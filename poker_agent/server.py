@@ -8,12 +8,15 @@ Only this computer can reach it.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import re
 import secrets
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -22,7 +25,7 @@ import numpy as np
 
 from poker_env import CALL, FOLD, RAISE, Table, VecPoker
 
-from . import humans, train
+from . import humans, screen, train
 from .advice import advise
 from .model import Agent
 from .snapshots import options, state
@@ -205,6 +208,8 @@ class App:
         self.summaries: dict[tuple, dict] = {}
         self.tests: dict[str, humans.HumanTest] = {}
         self.advisers: dict[tuple, Agent] = {}
+        self.latest_screen: dict | None = None
+        self.screen_seq = 0
         self.lock = threading.Lock()
 
     def running(self, folder: Path) -> bool:
@@ -262,14 +267,18 @@ class App:
 
     # ---- advice ----
 
-    def advice(self, body: dict) -> dict:
-        name, number = str(body.get("run")), str(body.get("milestone"))
+    def _load_adviser(self, name: str, number: str) -> Agent:
         self.milestone(name, number)  # checks the names
         path = run_folder(name) / "milestones" / f"{number}.pt"
         key = (str(path), path.stat().st_mtime_ns)
         if key not in self.advisers:
             self.advisers.clear()
             self.advisers[key] = Agent.load(path, self.device)
+        return self.advisers[key]
+
+    def advice(self, body: dict) -> dict:
+        name, number = str(body.get("run")), str(body.get("milestone"))
+        adviser = self._load_adviser(name, number)
         hole, board, button, stacks, actions = (
             body.get(k) for k in ("hole", "board", "button", "stacks", "actions"))
         whole = lambda x: type(x) is int and 0 <= x <= 10**8  # noqa: E731
@@ -280,9 +289,89 @@ class App:
             raise Problem("describe the hand with your cards, the board, the stacks and the moves")
         moves = [{"kind": a.get("kind"), "amount": a.get("amount", 0)} for a in actions]
         try:
-            return advise(self.advisers[key], hole, board, button, stacks, moves)
+            return advise(adviser, hole, board, button, stacks, moves)
         except (ValueError, KeyError, IndexError) as error:
             raise Problem(str(error)) from None
+
+    # ---- screen reading ----
+
+    def screen_status(self) -> dict:
+        host = screen.ollama_url()
+        models, error = [], None
+        try:
+            models = screen.list_ollama_models(host)
+        except RuntimeError as err:
+            error = str(err)
+        return {
+            "ollama_ok": error is None,
+            "host": host,
+            "models": models,
+            "selected_model": screen.pick_vision_model(models) if models else None,
+            "error": error,
+            "monitors": screen.list_monitors(),
+            "windows": screen.list_windows(),
+        }
+
+    def analyze_screen(self, body: dict) -> dict:
+        agent = None
+        if body.get("run") and body.get("milestone"):
+            agent = self._load_adviser(str(body["run"]), str(body["milestone"]))
+        big_blind = body.get("big_blind")
+        if big_blind is not None:
+            try:
+                big_blind = float(big_blind)
+            except (TypeError, ValueError):
+                raise Problem("big_blind must be a positive number") from None
+            if not 0 < big_blind <= 10**8:
+                raise Problem("big_blind must be positive")
+        model = str(body["model"]).strip() if body.get("model") else None
+        host = str(body["host"]).strip() if body.get("host") else None
+
+        image_b64 = body.get("image")
+        if image_b64 is not None:
+            if not isinstance(image_b64, str) or not image_b64.strip():
+                raise Problem("image must be a base64 string or data URL")
+            raw_b64 = image_b64.split(",", 1)[1] if image_b64.startswith("data:") and "," in image_b64 else image_b64
+            try:
+                raw_bytes = base64.b64decode(raw_b64, validate=True)
+            except binascii.Error:
+                raise Problem("invalid base64 image") from None
+            try:
+                png, _ = screen.prepare_image(raw_bytes)
+            except ValueError as err:
+                raise Problem(str(err)) from None
+        else:
+            monitor = body.get("monitor", 1)
+            hwnd = body.get("hwnd")
+            window_title = body.get("window_title")
+            if type(monitor) is not int or monitor < 0:
+                raise Problem("monitor must be a non-negative integer")
+            if hwnd is not None and type(hwnd) is not int:
+                raise Problem("hwnd must be an integer")
+            if window_title is not None and not isinstance(window_title, str):
+                raise Problem("window_title must be text")
+            try:
+                png, _ = screen.capture_image(monitor=monitor, hwnd=hwnd, window_title=window_title)
+            except ValueError as err:
+                raise Problem(str(err)) from None
+
+        try:
+            result = screen.analyze_image(png, model=model, host=host, agent=agent, big_blind=big_blind)
+        except ValueError as err:
+            raise Problem(str(err)) from None
+        except RuntimeError as err:
+            raise Problem(str(err), 503) from None
+
+        with self.lock:
+            self.screen_seq += 1
+            entry = {
+                **result,
+                "seq": self.screen_seq,
+                "time": time.time(),
+                "image": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
+            }
+            self.latest_screen = entry
+            return entry
 
     # ---- tests against people ----
 
@@ -425,6 +514,10 @@ class App:
                 game = self.game(key)
                 with game.lock:
                     return game.review()
+            case ["screen", "status"]:
+                return self.screen_status()
+            case ["screen", "latest"]:
+                return {"result": self.latest_screen}
         raise Problem("not found", 404)
 
     def post(self, parts, body):
@@ -441,6 +534,8 @@ class App:
                     return game.act(str(body.get("kind")), body.get("amount", 0))
             case ["advice"]:
                 return self.advice(body)
+            case ["screen", "analyze"]:
+                return self.analyze_screen(body)
             case ["tests"]:
                 return self.new_test(body)
             case ["tests", name, "players"]:
@@ -501,7 +596,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         def make():
             length = int(self.headers.get("Content-Length") or 0)
-            if not 0 <= length <= 10_000 or self.headers.get("Content-Type") != "application/json":
+            limit = 15_000_000 if self.path == "/api/screen/analyze" else 10_000
+            if not 0 <= length <= limit or self.headers.get("Content-Type") != "application/json":
                 raise Problem("expected a small JSON body")
             try:
                 body = json.loads(self.rfile.read(length) or b"{}")

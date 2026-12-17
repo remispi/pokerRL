@@ -468,6 +468,284 @@ function viewAdvice() {
       h("p.muted", {}, "For studying hands away from the table. Poker sites ban this kind of help during a game.")));
 }
 
+// ---- screen reader ----
+
+function viewScreen() {
+  const milestones = app.data?.milestones ?? [];
+  if (!app.screen) {
+    app.screen = { target: "monitor:1", model: "", milestone: milestones.at(-1)?.id ?? "",
+      bigBlind: "", status: null, result: null, seq: 0 };
+  }
+  const s = app.screen;
+  if (milestones.length && !milestones.some((m) => m.id === s.milestone)) s.milestone = milestones.at(-1).id;
+  if (!milestones.length) s.milestone = "";
+
+  const targetSel = h("select", { "aria-label": "Screen target",
+    onchange: (e) => { s.target = e.target.value; } });
+  const modelSel = h("select", { "aria-label": "Vision model",
+    onchange: (e) => { s.model = e.target.value; } });
+  const agentSel = h("select", { "aria-label": "Agent",
+    onchange: (e) => { s.milestone = e.target.value; } },
+  h("option", { value: "", selected: !s.milestone }, "None (comprehend only)"),
+  [...milestones].reverse().map((m) => h("option", { value: m.id, selected: m.id === s.milestone }, m.title)));
+  const bbInput = h("input", { type: "number", min: 0, step: "any", placeholder: "Auto",
+    value: s.bigBlind, style: { width: "90px" }, oninput: (e) => { s.bigBlind = e.target.value; } });
+
+  const statusBox = h("div"), output = h("div"), side = h(".stack");
+  const captureBtn = h("button.primary", { onclick: () => analyze({}), title: "Shortcut: Alt+S" },
+    "Capture screen (Alt+S)");
+  const fileInput = h("input", { type: "file", accept: "image/*", hidden: true, onchange: () => {
+    const file = fileInput.files?.[0];
+    if (file) readFile(file);
+    fileInput.value = "";
+  } });
+  const drop = h(".dropzone", {
+    onclick: () => fileInput.click(),
+    ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); },
+    ondragleave: () => drop.classList.remove("over"),
+    ondrop: (e) => {
+      e.preventDefault();
+      drop.classList.remove("over");
+      const file = e.dataTransfer?.files?.[0];
+      if (file) readFile(file);
+    },
+  }, "Click to upload a screenshot, drop an image here, or press Ctrl+V to paste");
+
+  function readFile(file) {
+    const reader = new FileReader();
+    reader.onload = () => analyze({ image: reader.result });
+    reader.readAsDataURL(file);
+  }
+
+  function populateStatus(st) {
+    s.status = st;
+    const targets = [
+      ...st.monitors.map((m) => [`monitor:${m.id}`,
+        m.id === 0 ? `All monitors (${m.width}×${m.height})` : `Monitor ${m.id} (${m.width}×${m.height})`]),
+      ...st.windows.map((w) => [`hwnd:${w.hwnd}`,
+        `Window: ${w.title.length > 52 ? w.title.slice(0, 51) + "…" : w.title}`]),
+    ];
+    if (!targets.some(([v]) => v === s.target)) s.target = targets[0]?.[0] ?? "monitor:1";
+    targetSel.replaceChildren(...targets.map(([v, label]) =>
+      h("option", { value: v, selected: v === s.target }, label)));
+
+    const models = st.models || [];
+    if (!models.some((m) => m.name === s.model)) s.model = st.selected_model || models[0]?.name || "";
+    modelSel.replaceChildren(...(models.length
+      ? models.map((m) => h("option", { value: m.name, selected: m.name === s.model },
+        m.name + (m.vision ? "" : " (text?)")))
+      : [h("option", { value: "" }, "No Ollama models")]));
+
+    if (!st.ollama_ok) {
+      statusBox.replaceChildren(h(".notice", { role: "note" },
+        `⚠ ${st.error} Local Ollama runs offline at ${st.host}.`));
+    } else if (!st.selected_model) {
+      statusBox.replaceChildren(h(".notice", { role: "note" },
+        "⚠ Local Ollama is running, but no vision model was recognized. Run ",
+        h("code", {}, "ollama pull qwen2.5vl"), " or pick an installed model above."));
+    } else {
+      statusBox.replaceChildren();
+    }
+  }
+
+  function loadIntoAdvice(prefill) {
+    if (!app.data?.config?.rules) return;
+    const rules = app.data.config.rules;
+    const hole = (prefill.hole || "").match(/../g) || [];
+    const board = (prefill.board || "").match(/../g) || [];
+    app.advice = {
+      run: app.run,
+      hole: hole.slice(0, rules.hole_cards),
+      board: board.slice(0, rules.board_cards.reduce((a, b) => a + b, 0)),
+      moves: [],
+      button: Math.min(prefill.button || 0, rules.num_players - 1),
+      blind: prefill.blind > 0 ? prefill.blind : rules.big_blind,
+      stacks: Array.from({ length: rules.num_players }, (_, p) => prefill.stacks?.[p] || rules.starting_stack),
+    };
+    show("advice");
+  }
+
+  function renderResult(res) {
+    if (!res) {
+      output.replaceChildren(h("p.muted", {},
+        "Capture a monitor or window, or paste/upload a poker screenshot to read the table and analyze the spot."));
+      side.replaceChildren(hotkeyPanel());
+      return;
+    }
+    const { reading, comprehension: c, image } = res;
+    const adv = c.agent_advice || {};
+    const blocks = [];
+    if (c.is_poker_table) {
+      const m = c.metrics;
+      const tile = (k, v) => h("div", {}, h(".muted", {}, k), h(".big", { style: { fontSize: "20px" } }, v));
+      blocks.push(
+        h("h2", {}, c.headline),
+        h("p", {}, c.summary),
+        h(".tiles", { style: { marginBottom: "14px" } },
+          tile("Position", m.hero_position),
+          tile("Pot", m.pot_bb != null ? `${chips(m.pot)} (${m.pot_bb} BB)` : chips(m.pot)),
+          tile("To call", m.to_call > 0 ? `${chips(m.to_call)} (${Math.round(m.pot_odds * 100)}%)` : "Free"),
+          tile("SPR", m.spr != null ? String(m.spr) : "–"),
+          tile("Raw equity", m.equity != null ? `${Math.round(m.equity * 100)}%` : "–")),
+      );
+      if (m.board_texture?.length) {
+        blocks.push(h("p.muted", {}, `Board texture: ${m.board_texture.join(", ")}`));
+      }
+      if (adv.available) {
+        blocks.push(
+          h(".muted", {}, "Agent recommendation (from visual snapshot)"),
+          h(".big", { style: { marginBottom: "6px" } }, adv.best.label),
+          drawOptions({ options: adv.options, action: adv.best.label }),
+          ...(adv.notes || []).map((n) => h("p.muted", { style: { marginTop: "6px" } }, `Note: ${n}`)),
+        );
+      } else if (adv.reason) {
+        blocks.push(h("p.muted", {}, `Agent advice: ${adv.reason}`));
+      }
+      if (c.advice_prefill && milestones.length) {
+        blocks.push(h(".row", { style: { marginTop: "12px" } },
+          h("button", { onclick: () => loadIntoAdvice(c.advice_prefill) }, "Open in Advice editor")));
+      }
+      blocks.push(drawTable({
+        stacks: reading.seats.map((x) => x.stack ?? 0),
+        holes: reading.seats.map((x) => x.seat === 0 ? reading.hero_cards.join("") : x.cards.join("") || "????"),
+        boards: [reading.board_cards.join("")],
+        bets: reading.seats.map((x) => x.bet ?? 0),
+        status: reading.seats.map((x) => x.status),
+        pot: reading.pot ?? 0,
+        seat: reading.to_act_seat ?? -1,
+        button: reading.button_seat ?? -1,
+        done: false,
+      }, reading.seats.map((x) => x.name)));
+    } else {
+      blocks.push(h("h2", {}, c.headline), h("p", {}, c.summary));
+    }
+    if (c.warnings?.length) {
+      blocks.push(h("ul.warn", {}, c.warnings.map((w) => h("li", {}, w))));
+    }
+    blocks.push(h("p.muted", { style: { marginTop: "10px" } },
+      `Model: ${reading.model} · Confidence: ${reading.confidence}` +
+      (reading.source_hint ? ` · Source: ${reading.source_hint}` : "")));
+    if (image) {
+      blocks.push(h("img.preview", { src: image, alt: "Captured poker screen" }));
+    }
+    output.replaceChildren(...blocks);
+
+    const pos = c.metrics?.positions || [];
+    side.replaceChildren(
+      c.is_poker_table && h(".panel", {}, h("h2", {}, "Detected seats"), h(".scroll", {},
+        h("table.data", {},
+          h("thead", {}, h("tr", {}, h("th", {}, "Seat"), h("th", {}, "Pos"), h("th.n", {}, "Stack"),
+            h("th.n", {}, "Bet"), h("th", {}, "Status"), h("th", {}, "Last"))),
+          h("tbody", {}, reading.seats.map((x, i) => h("tr", {},
+            h("td", {}, x.name + (i === reading.button_seat ? " (D)" : "")),
+            h("td", {}, pos[i] || ""),
+            h("td.n", {}, x.stack != null ? chips(x.stack) : "–"),
+            h("td.n", {}, x.bet ? chips(x.bet) : "0"),
+            h("td", {}, x.status),
+            h("td", {}, x.last_action || "–"))))))),
+      hotkeyPanel(),
+    );
+  }
+
+  function hotkeyPanel() {
+    const runFlag = app.run ? ` --run ${app.run}` : "";
+    const cmd = `python -m poker_agent.screen --hotkey ctrl+alt+s${runFlag} --server ${location.origin}`;
+    return h(".panel", {}, h("h2", {}, "Global hotkey"),
+      h("p.muted", {}, "To capture from anywhere on Windows even when another window is focused, run:"),
+      h("code.cmd", {}, cmd),
+      h("p.muted", { style: { margin: "10px 0 0" } },
+        "This page updates automatically when the hotkey sends a capture. For studying hands away from the table."));
+  }
+
+  const refreshStatus = guard(async () => {
+    populateStatus(await api("screen/status"));
+  });
+
+  const analyze = guard(async ({ image }) => {
+    captureBtn.disabled = true;
+    captureBtn.textContent = "Reading screen…";
+    try {
+      const body = {
+        model: modelSel.value || null,
+        run: s.milestone ? app.run : null,
+        milestone: s.milestone || null,
+        big_blind: bbInput.value ? +bbInput.value : null,
+      };
+      if (image) {
+        body.image = image;
+      } else {
+        const [kind, val] = (targetSel.value || "monitor:1").split(":");
+        if (kind === "hwnd") body.hwnd = +val;
+        else body.monitor = +val;
+      }
+      const res = await api("screen/analyze", body);
+      s.result = res;
+      s.seq = res.seq || 0;
+      renderResult(res);
+    } finally {
+      captureBtn.disabled = false;
+      captureBtn.textContent = "Capture screen (Alt+S)";
+    }
+  });
+
+  const root = h(".split", {},
+    h(".stack", {},
+      h(".panel", {},
+        h("h2", {}, "Read the screen"),
+        statusBox,
+        h(".row", { style: { marginBottom: "10px" } },
+          h("label", {}, "Source ", targetSel),
+          h("button", { onclick: refreshStatus }, "Refresh windows")),
+        h(".row", { style: { marginBottom: "12px" } },
+          h("label", {}, "Vision model ", modelSel),
+          h("label", {}, "Agent ", agentSel),
+          h("label", {}, "Big blind ", bbInput),
+          captureBtn),
+        fileInput, drop),
+      h(".panel", {}, output)),
+    side);
+
+  const onKey = (e) => {
+    if (!root.isConnected) { removeEventListener("keydown", onKey); return; }
+    if (e.altKey && !e.ctrlKey && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (!captureBtn.disabled) analyze({});
+    }
+  };
+  const onPaste = (e) => {
+    if (!root.isConnected) { removeEventListener("paste", onPaste); return; }
+    const item = [...(e.clipboardData?.items || [])].find((x) => x.type.startsWith("image/"));
+    const file = item?.getAsFile();
+    if (file) { e.preventDefault(); readFile(file); }
+  };
+  addEventListener("keydown", onKey);
+  addEventListener("paste", onPaste);
+
+  const pollLatest = setInterval(async () => {
+    if (!root.isConnected) { clearInterval(pollLatest); return; }
+    if (document.hidden) return;
+    try {
+      const { result } = await api("screen/latest");
+      if (result && result.seq !== s.seq) {
+        s.result = result;
+        s.seq = result.seq;
+        renderResult(result);
+      }
+    } catch {}
+  }, 2000);
+
+  renderResult(s.result);
+  refreshStatus();
+  api("screen/latest").then(({ result }) => {
+    if (result && result.seq !== s.seq && root.isConnected) {
+      s.result = result;
+      s.seq = result.seq;
+      renderResult(result);
+    }
+  }).catch(() => {});
+  return root;
+}
+
 // ---- tests against people ----
 
 const LEVELS = [["beginner", "Beginner", "plays now and then"], ["regular", "Regular", "plays most weeks"],
@@ -804,7 +1082,7 @@ function updateTraining(target) {
 
 // ---- navigation ----
 
-const VIEWS = { play: viewPlay, advice: viewAdvice, people: viewPeople, replays: viewReplays, training: viewTraining };
+const VIEWS = { play: viewPlay, advice: viewAdvice, screen: viewScreen, people: viewPeople, replays: viewReplays, training: viewTraining };
 
 function show(tab) {
   app.tab = tab;

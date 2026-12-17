@@ -42,8 +42,8 @@ Every deal is played from each seat, which cancels most of the card luck. The eq
 one that plays sensibly. Beating bots does not mean the agent is hard to exploit: a strong player
 may still find holes that these numbers do not show.
 
-**The UI** has five tabs. *Play* deals you in against any milestone and can review a finished hand
-with the agent's cards and probabilities. *Advice* and *People* are described below. *Replays* steps through milestone recordings. *Training*
+**The UI** has six tabs. *Play* deals you in against any milestone and can review a finished hand
+with the agent's cards and probabilities. *Advice*, *Screen* and *People* are described below. *Replays* steps through milestone recordings. *Training*
 shows progress. It only accepts connections from your own computer.
 
 ### Advice on a hand you enter
@@ -52,6 +52,18 @@ Enter your cards, the stacks, the button and the blind in your own chips, then e
 happened. On your turn the page shows what the agent would do and how often. It needs an agent trained
 for the same number of players, and it warns you when the stacks differ much from those it trained
 with. It is for studying hands away from the table: poker sites ban such help during a game.
+
+### Reading the screen
+
+In *Screen*, capture a monitor or window (`Alt+S`), or paste/upload a screenshot of a poker table. A
+local [Ollama](https://ollama.com/) vision model (for example `ollama pull qwen2.5vl`) reads the
+cards, pot, stacks, bets, button and acting player offline, and `pokerRL` computes exact hand
+strength, draws, equity, pot odds, SPR and optional agent advice from the snapshot. You can also
+trigger captures from anywhere on Windows with a global hotkey:
+
+```
+python -m poker_agent.screen --hotkey ctrl+alt+s --server http://127.0.0.1:8000
+```
 
 ### Testing against people
 

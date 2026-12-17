@@ -1,0 +1,1074 @@
+"""Read a poker table from the screen or an image and comprehend the situation.
+
+Captures a monitor, desktop window, or uploaded screenshot, extracts structured table state via a
+local Ollama vision-language model, and combines that reading with deterministic hand evaluation,
+equity, pot odds, and optional agent advice.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import ctypes
+import io
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+import mss
+import numpy as np
+from PIL import Image
+
+from poker_env import Rules, Table, VecPoker
+from poker_env import engine as E
+from poker_env.cards import RANKS, SUITS, cards as parse_cards
+from poker_env.evaluator import high_value, straight_table
+from poker_env.rules import CATEGORIES
+
+from .bots import equity as estimate_equity
+from .model import Agent
+from .snapshots import options as format_options
+
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+PREFERRED_VISION_MODELS = (
+    "qwen2.5vl",
+    "qwen3-vl",
+    "llama3.2-vision",
+    "gemma4",
+    "gemma3",
+    "minicpm-v",
+    "llava",
+    "moondream",
+    "bakllava",
+)
+VISION_HINTS = ("vl", "vision", "llava", "minicpm-v", "moondream", "bakllava", "gemma3", "gemma4")
+STREETS = ("preflop", "flop", "turn", "river", "showdown", "unknown")
+SEAT_STATUSES = ("live", "folded", "all-in", "out")
+SUIT_MAP = {"♠": "s", "♣": "c", "♥": "h", "♦": "d", "s": "s", "c": "c", "h": "h", "d": "d"}
+RANK_WORDS = {
+    "ace": "A", "king": "K", "queen": "Q", "jack": "J", "ten": "T",
+    "nine": "9", "eight": "8", "seven": "7", "six": "6", "five": "5",
+    "four": "4", "three": "3", "two": "2", "deuce": "2",
+}
+SUIT_WORDS = {"spade": "s", "spades": "s", "club": "c", "clubs": "c",
+              "heart": "h", "hearts": "h", "diamond": "d", "diamonds": "d"}
+
+READING_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "is_poker_table": {"type": "boolean"},
+        "source_hint": {"type": "string"},
+        "num_players": {"type": "integer"},
+        "hero_seat": {"type": "integer"},
+        "button_seat": {"type": ["integer", "null"]},
+        "to_act_seat": {"type": ["integer", "null"]},
+        "street": {"type": "string", "enum": list(STREETS)},
+        "hero_cards": {"type": "array", "items": {"type": "string"}},
+        "board_cards": {"type": "array", "items": {"type": "string"}},
+        "pot": {"type": ["number", "null"]},
+        "small_blind": {"type": ["number", "null"]},
+        "big_blind": {"type": ["number", "null"]},
+        "ante": {"type": ["number", "null"]},
+        "seats": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "seat": {"type": "integer"},
+                    "name": {"type": "string"},
+                    "stack": {"type": ["number", "null"]},
+                    "bet": {"type": ["number", "null"]},
+                    "status": {"type": "string", "enum": list(SEAT_STATUSES)},
+                    "cards": {"type": "array", "items": {"type": "string"}},
+                    "last_action": {"type": "string"},
+                },
+                "required": ["seat", "name", "stack", "bet", "status", "cards", "last_action"],
+            },
+        },
+        "situation_summary": {"type": "string"},
+        "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+        "warnings": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": [
+        "is_poker_table", "source_hint", "num_players", "hero_seat", "button_seat",
+        "to_act_seat", "street", "hero_cards", "board_cards", "pot", "small_blind",
+        "big_blind", "ante", "seats", "situation_summary", "confidence", "warnings",
+    ],
+}
+
+READING_PROMPT = """You are reading a screenshot of a poker table (from any site, stream, replay, or the pokerRL UI).
+Extract the exact visible table state as JSON matching the schema, and summarize the situation.
+
+Rules:
+- If the image is NOT a poker table, set "is_poker_table": false and explain briefly in "situation_summary".
+- Use 2-character card codes: rank in [2,3,4,5,6,7,8,9,T,J,Q,K,A] and lowercase suit in [c,d,h,s] (example: "As", "Kd", "Th", "7c"). Convert "10" to "T".
+- Number seats clockwise starting at 0 from the bottom/hero seat (or if ambiguous, clockwise from the top/bottom and set "hero_seat" to the player whose hole cards are face up and acting/viewed).
+- "button_seat" is the 0-based seat index wearing the dealer button (D). Null if not visible.
+- "to_act_seat" is the 0-based seat index whose turn it currently is (highlighted border, timer, or action buttons visible for hero). Null if hand is over or unclear.
+- For each seat: "stack" is chips behind (remaining stack, not including current bet in front), "bet" is chips currently put in front on this street (0 if none), "status" is "live", "folded", "all-in", or "out". Put face-up opponent cards in "cards" only if shown, otherwise [].
+- Never invent cards or numbers that are hidden or unreadable; use null or [] and add a note in "warnings".
+- In "situation_summary", concisely describe the poker situation: street, positions, effective stacks, pot/bets, hand strength/draws, and what decision hero or the acting player faces."""
+
+
+# ---- local Ollama client ----
+
+def ollama_url(url: str | None = None) -> str:
+    """Resolve and validate that the Ollama endpoint is strictly local (offline)."""
+    raw = (url or os.environ.get("OLLAMA_HOST") or DEFAULT_OLLAMA_URL).strip().rstrip("/")
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urlsplit(raw)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in LOCAL_HOSTS:
+        raise ValueError("only local Ollama endpoints (127.0.0.1 / localhost) are supported")
+    return raw
+
+
+def is_vision_model_name(name: str) -> bool:
+    low = name.lower()
+    return any(hint in low for hint in VISION_HINTS)
+
+
+def list_ollama_models(host: str | None = None, timeout: float = 3.0) -> list[dict]:
+    """Return locally installed Ollama models from /api/tags."""
+    base = ollama_url(host)
+    try:
+        response = httpx.get(f"{base}/api/tags", timeout=timeout)
+        response.raise_for_status()
+        models = response.json().get("models", [])
+    except httpx.HTTPError as error:
+        raise RuntimeError(
+            f"Local Ollama is not reachable at {base}. Start Ollama locally and pull a vision "
+            f"model such as qwen2.5vl or llama3.2-vision ({error})."
+        ) from error
+    out = []
+    for item in models:
+        name = str(item.get("name", ""))
+        if name:
+            out.append({
+                "name": name,
+                "size": int(item.get("size") or 0),
+                "vision": is_vision_model_name(name),
+            })
+    return out
+
+
+def pick_vision_model(models: list[dict] | list[str]) -> str | None:
+    """Select the best available local vision model, or None if none looks vision-capable."""
+    names = [m["name"] if isinstance(m, dict) else str(m) for m in models]
+    for preferred in PREFERRED_VISION_MODELS:
+        for name in names:
+            base = name.lower().split(":", 1)[0]
+            if base == preferred or base.startswith(preferred):
+                return name
+    for m in models:
+        if isinstance(m, dict) and m.get("vision"):
+            return m["name"]
+        if isinstance(m, str) and is_vision_model_name(m):
+            return m
+    return None
+
+
+# ---- screen and window capture ----
+
+def list_monitors() -> list[dict]:
+    """Return available displays from mss (0 = all monitors combined, 1+ = individual displays)."""
+    with mss.mss() as sct:
+        return [
+            {"id": i, "left": int(m["left"]), "top": int(m["top"]),
+             "width": int(m["width"]), "height": int(m["height"])}
+            for i, m in enumerate(sct.monitors)
+        ]
+
+
+def list_windows() -> list[dict]:
+    """List visible non-minimized desktop windows with their bounding rectangles."""
+    if sys.platform != "win32":
+        return []
+    user32 = ctypes.windll.user32
+    dwmapi = getattr(ctypes.windll, "dwmapi", None)
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    windows: list[dict] = []
+    enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def callback(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        if dwmapi is not None:
+            cloaked = ctypes.c_int(0)
+            if dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0:
+                if cloaked.value:
+                    return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        if not title or title == "Program Manager":
+            return True
+        rect = RECT()
+        ok = False
+        if dwmapi is not None:
+            ok = dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) == 0
+        if not ok:
+            ok = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+        w, h = rect.right - rect.left, rect.bottom - rect.top
+        if ok and w >= 120 and h >= 120:
+            windows.append({
+                "hwnd": int(hwnd),
+                "title": title,
+                "rect": {"left": int(rect.left), "top": int(rect.top), "width": int(w), "height": int(h)},
+            })
+        return True
+
+    user32.EnumWindows(enum_proc(callback), 0)
+    return windows
+
+
+def prepare_image(image_bytes: bytes, max_edge: int = 1600) -> tuple[bytes, dict]:
+    """Decode image bytes, downscale if larger than ``max_edge``, and re-encode as PNG."""
+    try:
+        img = Image.open(io.BytesIO(image_bytes))
+        img = img.convert("RGB")
+    except Exception as error:
+        raise ValueError(f"could not read image: {error}") from error
+    w, h = img.size
+    if max(w, h) > max_edge:
+        scale = max_edge / max(w, h)
+        img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue(), {"width": img.width, "height": img.height}
+
+
+def _clamp_box(box: dict, desktop: dict) -> dict:
+    left = max(desktop["left"], box["left"])
+    top = max(desktop["top"], box["top"])
+    right = min(desktop["left"] + desktop["width"], box["left"] + box["width"])
+    bottom = min(desktop["top"] + desktop["height"], box["top"] + box["height"])
+    w, h = right - left, bottom - top
+    if w <= 0 or h <= 0:
+        raise ValueError("capture region is outside the visible desktop")
+    return {"left": left, "top": top, "width": w, "height": h}
+
+
+def capture_image(*, monitor: int = 1, hwnd: int | None = None, window_title: str | None = None,
+                  region: tuple[int, int, int, int] | None = None, max_edge: int = 1600) -> tuple[bytes, dict]:
+    """Capture a desktop monitor, window, or explicit rectangle and return PNG bytes + metadata."""
+    matched_title = None
+    with mss.mss() as sct:
+        desktop = sct.monitors[0]
+        if hwnd is not None or window_title:
+            wins = list_windows()
+            win = None
+            if hwnd is not None:
+                win = next((w for w in wins if w["hwnd"] == hwnd), None)
+            elif window_title:
+                needle = window_title.casefold()
+                win = next((w for w in wins if needle in w["title"].casefold()), None)
+            if win is None:
+                raise ValueError("matching visible window was not found")
+            box = _clamp_box(win["rect"], desktop)
+            matched_title = win["title"]
+        elif region is not None:
+            left, top, width, height = region
+            if width <= 0 or height <= 0:
+                raise ValueError("capture region width and height must be positive")
+            box = _clamp_box({"left": left, "top": top, "width": width, "height": height}, desktop)
+        else:
+            if not 0 <= monitor < len(sct.monitors):
+                raise ValueError(f"monitor {monitor} not found (available: 0..{len(sct.monitors) - 1})")
+            m = sct.monitors[monitor]
+            box = {"left": int(m["left"]), "top": int(m["top"]),
+                   "width": int(m["width"]), "height": int(m["height"])}
+        shot = sct.grab(box)
+        img = Image.frombytes("RGB", shot.size, shot.rgb)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png, meta = prepare_image(buf.getvalue(), max_edge=max_edge)
+    return png, {**meta, "box": box, "title": matched_title}
+
+
+# ---- card and reading normalization ----
+
+def normalize_card(text: str) -> str | None:
+    """Normalize a VLM card token (e.g. '10♥', 'as', 'Ace of Spades') to 'As' or None."""
+    if not isinstance(text, str):
+        return None
+    s = text.strip()
+    if not s:
+        return None
+    low = s.lower()
+    if " of " in low:
+        parts = [p.strip() for p in low.split(" of ", 1)]
+        r = RANK_WORDS.get(parts[0], parts[0].upper())
+        r = "T" if r == "10" else r
+        suit = SUIT_WORDS.get(parts[1])
+        if len(r) == 1 and r in RANKS and suit in SUITS:
+            return r + suit
+    for sym, letter in SUIT_MAP.items():
+        s = s.replace(sym, letter)
+    s = re.sub(r"\s+", "", s).replace("10", "T")
+    if len(s) != 2:
+        return None
+    rank, suit = s[0].upper(), s[1].lower()
+    if rank in RANKS and suit in SUITS:
+        return rank + suit
+    return None
+
+
+def _clean_num(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return None
+    return x if np.isfinite(x) and x >= 0 else None
+
+
+def _extract_json(text: str) -> dict:
+    s = text.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.DOTALL).strip()
+    try:
+        data = json.loads(s)
+    except ValueError:
+        start, end = s.find("{"), s.rfind("}")
+        if start < 0 or end <= start:
+            raise ValueError("vision model did not return valid JSON") from None
+        data = json.loads(s[start : end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("vision model reply was not a JSON object")
+    return data
+
+
+def normalize_reading(raw: dict) -> dict:
+    """Validate and canonicalize a raw VLM table reading so seat 0 is always hero."""
+    warnings = [str(w).strip() for w in (raw.get("warnings") or []) if str(w).strip()]
+    is_poker = bool(raw.get("is_poker_table"))
+    source = str(raw.get("source_hint") or "").strip()
+    summary = str(raw.get("situation_summary") or "").strip()
+    confidence = str(raw.get("confidence") or "medium").lower()
+    if confidence not in ("high", "medium", "low"):
+        confidence = "medium"
+
+    raw_seats = list(raw.get("seats") or [])
+    n_raw = raw.get("num_players")
+    n = int(n_raw) if isinstance(n_raw, int) and 2 <= n_raw <= 10 else max(2, min(10, len(raw_seats) or 2))
+
+    # Build seat list indexed 0..n-1 before hero rotation.
+    by_idx = {i: {"seat": i, "name": f"Seat {i + 1}", "stack": None, "bet": 0.0,
+                  "status": "live", "cards": [], "last_action": ""} for i in range(n)}
+    for k, entry in enumerate(raw_seats):
+        if not isinstance(entry, dict):
+            continue
+        idx = entry.get("seat") if isinstance(entry.get("seat"), int) else k
+        if not 0 <= idx < n:
+            continue
+        status = str(entry.get("status") or "live").lower()
+        if status not in SEAT_STATUSES:
+            status = "live"
+        by_idx[idx] = {
+            "seat": idx,
+            "name": str(entry.get("name") or f"Seat {idx + 1}").strip() or f"Seat {idx + 1}",
+            "stack": _clean_num(entry.get("stack")),
+            "bet": _clean_num(entry.get("bet")) or 0.0,
+            "status": status,
+            "cards": [c for c in (normalize_card(x) for x in (entry.get("cards") or [])) if c],
+            "last_action": str(entry.get("last_action") or "").strip(),
+        }
+
+    hero_raw = raw.get("hero_seat")
+    hero_idx = hero_raw if isinstance(hero_raw, int) and 0 <= hero_raw < n else 0
+    rotate = lambda idx: (idx - hero_idx) % n if isinstance(idx, int) and 0 <= idx < n else None  # noqa: E731
+
+    seats = []
+    for p in range(n):
+        orig = by_idx[(hero_idx + p) % n]
+        seats.append({**orig, "seat": p})
+    button_seat = rotate(raw.get("button_seat"))
+    to_act_seat = rotate(raw.get("to_act_seat"))
+
+    seen_cards: set[str] = set()
+    def dedupe(items):
+        out = []
+        for item in items:
+            token = str(item).strip().lower() if item is not None else ""
+            if token in ("", "?", "??", "x", "xx", "hidden", "unknown"):
+                continue
+            c = normalize_card(item)
+            if c is None:
+                warnings.append(f"Ignored unrecognized card {item!r}.")
+            elif c in seen_cards:
+                warnings.append(f"Ignored duplicate card {c}.")
+            else:
+                seen_cards.add(c)
+                out.append(c)
+        return out
+
+    hero_cards = dedupe(raw.get("hero_cards") or seats[0]["cards"])
+    board_cards = dedupe(raw.get("board_cards") or [])
+    for seat in seats:
+        if seat["seat"] == 0 and hero_cards:
+            seat["cards"] = list(hero_cards)
+        else:
+            seat["cards"] = dedupe(seat["cards"])
+
+    street = str(raw.get("street") or "unknown").lower()
+    if street not in STREETS:
+        street = "unknown"
+    by_count = {0: "preflop", 3: "flop", 4: "turn", 5: "river"}
+    inferred_street = by_count.get(len(board_cards))
+    if len(board_cards) in (1, 2) or len(board_cards) > 5:
+        warnings.append(f"Board has {len(board_cards)} cards, which is not a complete street.")
+    elif inferred_street and street == "unknown":
+        street = inferred_street
+    elif inferred_street and street not in ("showdown", inferred_street):
+        warnings.append(f"Board has {len(board_cards)} cards ({inferred_street}), but reading said {street}.")
+
+    return {
+        "is_poker_table": is_poker,
+        "source_hint": source,
+        "num_players": n,
+        "hero_seat": 0,
+        "button_seat": button_seat,
+        "to_act_seat": to_act_seat,
+        "street": street,
+        "hero_cards": hero_cards,
+        "board_cards": board_cards,
+        "pot": _clean_num(raw.get("pot")),
+        "small_blind": _clean_num(raw.get("small_blind")),
+        "big_blind": _clean_num(raw.get("big_blind")),
+        "ante": _clean_num(raw.get("ante")),
+        "seats": seats,
+        "situation_summary": summary,
+        "confidence": confidence,
+        "warnings": list(dict.fromkeys(warnings)),
+    }
+
+
+def read_poker_image(image_bytes: bytes, *, model: str | None = None, host: str | None = None,
+                     timeout: float = 90.0) -> dict:
+    """Send a PNG/JPEG screenshot to the local Ollama VLM and return a normalized reading."""
+    png, meta = prepare_image(image_bytes)
+    base = ollama_url(host)
+    chosen = model
+    if not chosen:
+        models = list_ollama_models(base, timeout=min(timeout, 5.0))
+        chosen = pick_vision_model(models)
+        if not chosen:
+            names = ", ".join(m["name"] for m in models) or "none"
+            raise RuntimeError(
+                f"No local Ollama vision model found (installed: {names}). "
+                "Pull one with `ollama pull qwen2.5vl` or `ollama pull llama3.2-vision`."
+            )
+    payload = {
+        "model": chosen,
+        "stream": False,
+        "format": READING_SCHEMA,
+        "options": {"temperature": 0},
+        "messages": [
+            {"role": "system", "content": "You accurately extract poker table state from images as JSON."},
+            {"role": "user", "content": READING_PROMPT,
+             "images": [base64.b64encode(png).decode("ascii")]},
+        ],
+    }
+    try:
+        response = httpx.post(f"{base}/api/chat", json=payload, timeout=timeout)
+        response.raise_for_status()
+        content = response.json()["message"]["content"]
+    except httpx.HTTPError as error:
+        raise RuntimeError(f"Ollama vision request failed ({chosen} at {base}): {error}") from error
+    except (KeyError, TypeError) as error:
+        raise RuntimeError(f"Unexpected Ollama response format: {error}") from error
+    reading = normalize_reading(_extract_json(content))
+    reading["model"] = chosen
+    reading["image"] = meta
+    return reading
+
+
+# ---- deterministic poker situation comprehension ----
+
+def seat_positions(num_players: int, button_seat: int | None) -> list[str]:
+    """Readable table positions (seat 0..n-1) given ``button_seat``."""
+    if button_seat is None or not 0 <= button_seat < num_players:
+        return [f"Seat {p + 1}" for p in range(num_players)]
+    if num_players == 2:
+        names = ["BTN/SB", "BB"]
+    elif num_players == 3:
+        names = ["BTN", "SB", "BB"]
+    elif num_players == 4:
+        names = ["BTN", "SB", "BB", "CO"]
+    elif num_players == 5:
+        names = ["BTN", "SB", "BB", "UTG", "CO"]
+    elif num_players == 6:
+        names = ["BTN", "SB", "BB", "UTG", "HJ", "CO"]
+    else:
+        middle = [f"MP{i}" if i > 1 else "UTG+1" for i in range(1, num_players - 5)]
+        names = ["BTN", "SB", "BB", "UTG", *middle, "HJ", "CO"]
+    out = [""] * num_players
+    for offset, label in enumerate(names):
+        out[(button_seat + offset) % num_players] = label
+    return out
+
+
+def hand_class(hole: list[str]) -> str | None:
+    """Canonical two-card preflop label like 'AKs', 'QJo', or '77'."""
+    if len(hole) != 2:
+        return None
+    a, b = hole[0][0], hole[1][0]
+    ia, ib = RANKS.index(a), RANKS.index(b)
+    if ia < ib:
+        a, b = b, a
+    if a == b:
+        return a + b
+    return a + b + ("s" if hole[0][1] == hole[1][1] else "o")
+
+
+def _straight_draws(rank_mask: int) -> list[str]:
+    draws = []
+    wheel_mask = (1 << 12) | 0b1111
+    has_oesd = False
+    has_gutshot = False
+    windows = [0b11111 << r for r in range(9)] + [wheel_mask]
+    for w in windows:
+        hits = (rank_mask & w).bit_count()
+        if hits == 4:
+            # Open-ended if the missing rank is at either end (excluding wheel/broadway one-sided).
+            missing = w & ~rank_mask
+            low_bit = w & -w
+            high_bit = 1 << (w.bit_length() - 1)
+            if w != wheel_mask and (missing == low_bit or missing == high_bit) and w != (0b11111 << 8):
+                has_oesd = True
+            else:
+                has_gutshot = True
+    if has_oesd:
+        draws.append("open-ended straight draw")
+    elif has_gutshot:
+        draws.append("gutshot straight draw")
+    return draws
+
+
+def describe_hand_and_board(hole: list[str], board: list[str]) -> dict:
+    """Exact made hand category, board texture, and draw info using poker_env's evaluator."""
+    out = {"hand_class": hand_class(hole), "made_hand": None, "board_texture": [], "draws": []}
+    if len(board) >= 3:
+        b_cards = parse_cards("".join(board))
+        suits = [c & 3 for c in b_cards]
+        ranks = [c >> 2 for c in b_cards]
+        max_suit = max(suits.count(s) for s in set(suits))
+        if max_suit >= 3:
+            out["board_texture"].append("monotone" if max_suit == len(b_cards) else "3-flush")
+        elif max_suit == 2:
+            out["board_texture"].append("two-tone")
+        else:
+            out["board_texture"].append("rainbow")
+        max_rank = max(ranks.count(r) for r in set(ranks))
+        if max_rank >= 3:
+            out["board_texture"].append("trips on board")
+        elif sum(ranks.count(r) == 2 for r in set(ranks)) >= 2:
+            out["board_texture"].append("double-paired")
+        elif max_rank == 2:
+            out["board_texture"].append("paired")
+        if max(ranks) - min(ranks) <= 4 and len(set(ranks)) >= 3:
+            out["board_texture"].append("connected")
+
+    if len(hole) == 2 and len(board) in (3, 4, 5):
+        rules = Rules(num_players=2)
+        h_arr = np.array(parse_cards("".join(hole)), dtype=np.int64)
+        b_arr = np.array(parse_cards("".join(board)), dtype=np.int64)
+        val = int(high_value(h_arr, b_arr, rules.compile(), straight_table(rules)))
+        cat = CATEGORIES[val >> 20]
+        out["made_hand"] = cat.replace("_", " ")
+        if len(board) in (3, 4):
+            all_cards = parse_cards("".join(hole + board))
+            suit_counts = [sum((c & 3) == s for c in all_cards) for s in range(4)]
+            if max(suit_counts) == 4 and (val >> 20) < CATEGORIES.index("flush"):
+                out["draws"].append("flush draw")
+            elif len(board) == 3 and max(suit_counts) == 3 and (val >> 20) < CATEGORIES.index("flush"):
+                out["draws"].append("backdoor flush draw")
+            if (val >> 20) < CATEGORIES.index("straight"):
+                mask = 0
+                for c in all_cards:
+                    mask |= 1 << (c >> 2)
+                out["draws"].extend(_straight_draws(mask))
+    return out
+
+
+def _snapshot_equity(hole: list[str], board: list[str], opponents: int, samples: int = 4000) -> float | None:
+    if len(hole) != 2 or len(board) not in (0, 3, 4, 5) or opponents < 1:
+        return None
+    rules = Rules(num_players=min(10, opponents + 1))
+    s = np.zeros((1, E.row_size(rules)), dtype=np.int32)
+    h_vals = parse_cards("".join(hole))
+    b_vals = parse_cards("".join(board))
+    for k, c in enumerate(h_vals):
+        s[0, E.HOLE + k] = c
+    for k, c in enumerate(b_vals):
+        s[0, E.BOARD + k] = c
+    s[0, E.BOARD_LEN] = len(b_vals)
+    s[0, E.STATUS : E.STATUS + opponents + 1] = E.LIVE
+    out = np.zeros(1, dtype=np.float64)
+    estimate_equity(s, rules.compile(), straight_table(rules),
+                    np.array([0], dtype=np.int64), np.array([20261217], dtype=np.uint64), samples, out)
+    return float(out[0])
+
+
+def _infer_big_blind(reading: dict, agent: Agent | None) -> tuple[float, bool]:
+    if reading.get("big_blind") and reading["big_blind"] > 0:
+        return float(reading["big_blind"]), False
+    bets = [s["bet"] or 0.0 for s in reading["seats"]]
+    pot = reading.get("pot")
+    if reading["street"] == "preflop" and any(b > 0 for b in bets):
+        nonzero = sorted(b for b in bets if b > 0)
+        if len(nonzero) >= 2 and pot and abs(sum(bets) - pot) <= 1e-6 * pot + 1e-3:
+            return float(max(nonzero)), True
+    if agent is not None:
+        return float(agent.rules.big_blind), True
+    return 0.0, True
+
+
+def table_from_snapshot(rules: Rules, *, button: int, pot: int, board: str, hero_hole: str,
+                        stacks: list[int], bets: list[int], statuses: list[str],
+                        to_act: int = 0) -> Table:
+    """Build a ``Table`` directly from a mid-hand visual snapshot for agent inference."""
+    n = rules.num_players
+    if len(stacks) != n or len(bets) != n or len(statuses) != n:
+        raise ValueError(f"expected {n} seats, got {len(stacks)}")
+    board_cards = parse_cards(board)
+    hole_cards = parse_cards(hero_hole)
+    if len(hole_cards) != rules.hole_cards:
+        raise ValueError(f"need {rules.hole_cards} hero hole cards")
+    cum_boards = np.cumsum(rules.board_cards).tolist()
+    if len(board_cards) not in cum_boards:
+        raise ValueError(f"board length {len(board_cards)} does not match rules {rules.board_cards}")
+    street = cum_boards.index(len(board_cards))
+
+    table = Table(rules, seed=0)
+    s = table._s
+    s[:] = 0
+    E.init_deck(s, table._R)
+    for k in range(E.HOLE, E.DECK):
+        s[k] = -1
+    s[E.BUTTON] = button % n
+    s[E.STREET] = street
+    s[E.TO_ACT] = to_act
+    s[E.NUM_BOARDS] = 1
+    s[E.BOARD_LEN] = len(board_cards)
+    cur_bet = max(bets) if bets else 0
+    s[E.CUR_BET] = cur_bet
+    s[E.FULL_BET] = cur_bet
+    s[E.MIN_INC] = max(rules.effective_min_bet,
+                       cur_bet - rules.big_blind if street == 0 and cur_bet > rules.big_blind else cur_bet)
+    s[E.NUM_BETS] = 1 if cur_bet > 0 else 0
+    s[E.POT] = max(pot, sum(bets))
+    s[E.AGGRESSOR] = bets.index(cur_bet) if cur_bet > 0 else -1
+
+    status_map = {"live": E.LIVE, "folded": E.FOLDED, "all-in": E.ALL_IN, "out": E.OUT}
+    num_in = 0
+    contesting = []
+    for p in range(n):
+        code = status_map.get(statuses[p], E.LIVE)
+        if code == E.LIVE and stacks[p] <= 0:
+            code = E.ALL_IN
+        s[E.STATUS + p] = code
+        s[E.STACK + p] = max(0, int(stacks[p]))
+        s[E.BET + p] = max(0, int(bets[p]))
+        if code != E.OUT:
+            num_in += 1
+        if code in (E.LIVE, E.ALL_IN):
+            contesting.append(p)
+        s[E.ACTED + p] = 0 if p == to_act else int(code == E.LIVE and bets[p] == cur_bet and cur_bet > 0)
+    s[E.NUM_IN] = num_in
+
+    prior_pot = max(0, int(s[E.POT]) - sum(bets))
+    share = prior_pot // max(1, len(contesting))
+    for p in range(n):
+        extra = share if p in contesting else 0
+        s[E.TOTAL + p] = s[E.BET + p] + extra
+        s[E.START + p] = s[E.STACK + p] + s[E.TOTAL + p]
+
+    # Put hero cards & board cards in place and keep the remaining deck free of duplicates.
+    deck = s[E.DECK : E.DECK + rules.deck_size]
+    placed = []
+    for c, val in enumerate(hole_cards):
+        s[E.HOLE + c] = val
+        placed.append(val)
+    for k, val in enumerate(board_cards):
+        s[E.BOARD + k] = val
+        placed.append(val)
+    for idx, val in enumerate(placed):
+        hits = np.flatnonzero(deck == val)
+        if not len(hits):
+            raise ValueError("a card is repeated or not in this deck")
+        other = int(hits[0])
+        deck[idx], deck[other] = deck[other], deck[idx]
+    return table
+
+
+def _agent_advice_from_reading(reading: dict, agent: Agent, big_blind: float) -> dict:
+    rules = agent.rules
+    if not reading["is_poker_table"]:
+        return {"available": False, "reason": "No poker table detected."}
+    if reading["num_players"] != rules.num_players:
+        return {
+            "available": False,
+            "reason": f"Selected agent plays {rules.num_players}-handed, but the screen shows {reading['num_players']} players.",
+        }
+    if len(reading["hero_cards"]) != rules.hole_cards:
+        return {
+            "available": False,
+            "reason": f"Need {rules.hole_cards} hero hole cards on screen (saw {len(reading['hero_cards'])}).",
+        }
+    hero = reading["seats"][0]
+    if hero["status"] != "live":
+        return {"available": False, "reason": f"Hero is {hero['status']} and has no decision."}
+    if reading["to_act_seat"] not in (None, 0):
+        return {"available": False, "reason": f"Waiting on {reading['seats'][reading['to_act_seat']]['name']} to act."}
+
+    screen_bb = big_blind if big_blind > 0 else float(rules.big_blind)
+    to_agent = rules.big_blind / screen_bb
+    unit = rules.chip_unit
+    snap_round = lambda x: max(0, round((x or 0.0) * to_agent / unit) * unit)  # noqa: E731
+
+    stacks = [snap_round(s["stack"] if s["stack"] is not None else rules.stacks[i] / to_agent)
+              for i, s in enumerate(reading["seats"])]
+    bets = [snap_round(s["bet"]) for s in reading["seats"]]
+    pot = snap_round(reading["pot"]) if reading["pot"] is not None else sum(bets)
+    statuses = [s["status"] for s in reading["seats"]]
+    button = reading["button_seat"] if reading["button_seat"] is not None else 0
+
+    try:
+        table = table_from_snapshot(
+            rules, button=button, pot=pot, board="".join(reading["board_cards"]),
+            hero_hole="".join(reading["hero_cards"]), stacks=stacks, bets=bets,
+            statuses=statuses, to_act=0,
+        )
+        if table.done or table.seat != 0:
+            return {"available": False, "reason": "No legal action for hero in this snapshot."}
+        env = VecPoker(rules, 1, auto_reset=False, threads=1, **agent.env_options)
+        out = env.load([table])
+        probs = agent.probs(out.obs, out.mask)[0]
+        amounts = env.raise_amounts[0]
+        legal = [a for a in range(len(amounts)) if amounts[a] >= 0]
+        choices = format_options(table, amounts, probs)
+    except ValueError as error:
+        return {"available": False, "reason": str(error)}
+
+    facing = max(bets)
+    from_agent = 1.0 / to_agent
+    enriched = []
+    for choice, a in zip(choices, legal):
+        kind = ("fold", "call", "raise")[min(a, 2)]
+        amt_agent = int(amounts[a]) if a > 1 else (table.legal.to_call if a else 0)
+        amt_screen = round(amt_agent * from_agent, 2)
+        if kind == "fold":
+            label = "Fold"
+        elif kind == "call":
+            label = f"Call {amt_screen:g}" if amt_agent else "Check"
+        elif amt_agent >= bets[0] + stacks[0]:
+            label = f"All-in {amt_screen:g}"
+        else:
+            label = f"{'Raise to' if facing else 'Bet'} {amt_screen:g}"
+        enriched.append({
+            "kind": kind,
+            "amount": amt_screen,
+            "amount_bb": round(amt_agent / rules.big_blind, 2),
+            "label": label,
+            "prob": choice["prob"],
+        })
+    enriched.sort(key=lambda x: -x["prob"])
+    notes = []
+    if reading["street"] != "preflop":
+        notes.append("Snapshot advice has no earlier-street betting history.")
+    if reading["button_seat"] is None:
+        notes.append("Dealer button was not detected; assumed hero is on the button.")
+    trained = list(rules.stacks)
+    if any(abs(st / trained[i] - 1) > 0.2
+           for i, st in enumerate(stacks) if statuses[i] in ("live", "all-in")):
+        notes.append(f"Stacks differ from the {trained[0] / rules.big_blind:g} BB stacks the agent trained on.")
+    return {
+        "available": True,
+        "best": enriched[0],
+        "options": enriched,
+        "notes": notes,
+    }
+
+
+def comprehend_situation(reading: dict, agent: Agent | None = None,
+                         big_blind_override: float | None = None) -> dict:
+    """Turn a normalized screen reading into exact poker metrics, equity, summary, and advice."""
+    if not reading["is_poker_table"]:
+        return {
+            "is_poker_table": False,
+            "headline": "No poker table detected on screen",
+            "summary": reading["situation_summary"] or "Capture a window or screen showing a poker table.",
+            "warnings": reading["warnings"],
+            "agent_advice": {"available": False, "reason": "No poker table detected."},
+        }
+
+    n = reading["num_players"]
+    seats = reading["seats"]
+    positions = seat_positions(n, reading["button_seat"])
+    hero = seats[0]
+    bb, bb_inferred = _infer_big_blind(reading, agent)
+    if big_blind_override and big_blind_override > 0:
+        bb, bb_inferred = float(big_blind_override), False
+
+    live_opponents = [s for s in seats[1:] if s["status"] in ("live", "all-in")]
+    pot = reading["pot"] if reading["pot"] is not None else sum(s["bet"] or 0.0 for s in seats)
+    max_bet = max((s["bet"] or 0.0 for s in seats), default=0.0)
+    hero_bet = hero["bet"] or 0.0
+    hero_stack = hero["stack"]
+    to_call = max(0.0, max_bet - hero_bet)
+    if hero_stack is not None:
+        to_call = min(to_call, hero_stack)
+    pot_odds = (to_call / (pot + to_call)) if to_call > 0 and (pot + to_call) > 0 else 0.0
+
+    opp_totals = [
+        s["stack"] + (s["bet"] or 0.0)
+        for s in live_opponents if s["stack"] is not None
+    ]
+    if hero_stack is not None and opp_totals:
+        eff_stack = min(hero_stack + hero_bet, max(opp_totals))
+    elif hero_stack is not None:
+        eff_stack = hero_stack + hero_bet
+    else:
+        eff_stack = None
+    spr = (hero_stack / pot) if (hero_stack is not None and pot > 0) else None
+
+    cards_info = describe_hand_and_board(reading["hero_cards"], reading["board_cards"])
+    eq = _snapshot_equity(reading["hero_cards"], reading["board_cards"], len(live_opponents))
+
+    parts = [reading["street"].capitalize(), positions[0]]
+    if reading["hero_cards"]:
+        parts.append("".join(reading["hero_cards"]))
+    if cards_info["made_hand"]:
+        parts.append(cards_info["made_hand"])
+    elif cards_info["hand_class"]:
+        parts.append(cards_info["hand_class"])
+    if cards_info["draws"]:
+        parts.append(", ".join(cards_info["draws"]))
+    headline = " · ".join(parts)
+
+    metrics = {
+        "street": reading["street"],
+        "hero_position": positions[0],
+        "positions": positions,
+        "big_blind": bb if bb > 0 else None,
+        "big_blind_inferred": bb_inferred,
+        "pot": round(pot, 2),
+        "pot_bb": round(pot / bb, 2) if bb > 0 else None,
+        "to_call": round(to_call, 2),
+        "to_call_bb": round(to_call / bb, 2) if bb > 0 else None,
+        "pot_odds": round(pot_odds, 4) if to_call > 0 else 0.0,
+        "effective_stack": round(eff_stack, 2) if eff_stack is not None else None,
+        "effective_stack_bb": round(eff_stack / bb, 2) if eff_stack is not None and bb > 0 else None,
+        "spr": round(spr, 2) if spr is not None else None,
+        "live_players": 1 + len(live_opponents) if hero["status"] in ("live", "all-in") else len(live_opponents),
+        "equity": round(eq, 4) if eq is not None else None,
+        **cards_info,
+    }
+
+    bullets = []
+    if reading["situation_summary"]:
+        bullets.append(reading["situation_summary"])
+    if eq is not None:
+        bullets.append(f"Estimated raw equity vs {len(live_opponents)} random hand(s): {round(eq * 100, 1)}%.")
+    if to_call > 0:
+        need = round(pot_odds * 100, 1)
+        bb_note = f" ({to_call / bb:.1f} BB)" if bb > 0 else ""
+        bullets.append(f"Facing {to_call:g}{bb_note} to call into {pot:g}; pot odds require {need}% equity.")
+    elif hero["status"] == "live" and reading["to_act_seat"] in (None, 0):
+        bullets.append(f"Action can check for free into a pot of {pot:g}" + (f" ({pot / bb:.1f} BB)." if bb > 0 else "."))
+    if spr is not None:
+        bullets.append(f"Stack-to-pot ratio (SPR) is {spr:.1f}.")
+
+    advice = _agent_advice_from_reading(reading, agent, bb) if agent is not None else {
+        "available": False, "reason": "No trained agent selected."}
+    if advice.get("available"):
+        best = advice["best"]
+        bullets.append(f"Agent leans toward {best['label']} ({round(best['prob'] * 100)}%).")
+
+    warnings = list(reading["warnings"])
+    if bb_inferred and bb > 0:
+        warnings.append(f"Big blind was inferred as {bb:g}; verify or adjust if needed.")
+
+    return {
+        "is_poker_table": True,
+        "headline": headline,
+        "summary": " ".join(bullets),
+        "metrics": metrics,
+        "warnings": list(dict.fromkeys(warnings)),
+        "agent_advice": advice,
+        "advice_prefill": {
+            "hole": "".join(reading["hero_cards"]),
+            "board": "".join(reading["board_cards"]),
+            "button": reading["button_seat"] if reading["button_seat"] is not None else 0,
+            "blind": bb if bb > 0 else 10,
+            "stacks": [round((s["stack"] or 0.0) + (s["bet"] or 0.0), 2) for s in seats],
+        },
+    }
+
+
+def analyze_image(image_bytes: bytes, *, model: str | None = None, host: str | None = None,
+                  agent: Agent | None = None, big_blind: float | None = None,
+                  timeout: float = 90.0) -> dict:
+    """End-to-end image read + situation comprehension + optional agent advice."""
+    reading = read_poker_image(image_bytes, model=model, host=host, timeout=timeout)
+    comprehension = comprehend_situation(reading, agent=agent, big_blind_override=big_blind)
+    return {"reading": reading, "comprehension": comprehension}
+
+
+# ---- Windows global hotkey listener + CLI ----
+
+MODIFIERS = {"alt": 0x0001, "ctrl": 0x0002, "control": 0x0002, "shift": 0x0004, "win": 0x0008}
+SPECIAL_KEYS = {**{f"f{i}": 0x6F + i for i in range(1, 13)}, "space": 0x20, "enter": 0x0D}
+
+
+def parse_hotkey(combo: str) -> tuple[int, int]:
+    """Parse 'ctrl+alt+s' into Windows (modifiers, virtual_key)."""
+    parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+    if len(parts) < 2:
+        raise ValueError("hotkey needs at least one modifier and a key, e.g. 'ctrl+alt+s'")
+    mods = 0
+    for m in parts[:-1]:
+        if m not in MODIFIERS:
+            raise ValueError(f"unknown hotkey modifier {m!r}")
+        mods |= MODIFIERS[m]
+    key = parts[-1]
+    if key in SPECIAL_KEYS:
+        vk = SPECIAL_KEYS[key]
+    elif len(key) == 1 and key.isalnum():
+        vk = ord(key.upper())
+    else:
+        raise ValueError(f"unsupported hotkey key {key!r}")
+    return mods, vk
+
+
+def _load_agent_from_args(run: str | None, milestone: str | None) -> Agent | None:
+    if not run:
+        return None
+    folder = Path("runs") / run / "milestones"
+    if not folder.exists():
+        raise FileNotFoundError(f"no milestones found in {folder}")
+    if milestone:
+        path = folder / f"{milestone}.pt"
+    else:
+        pts = sorted(folder.glob("*.pt"))
+        if not pts:
+            raise FileNotFoundError(f"no .pt files in {folder}")
+        path = pts[-1]
+    return Agent.load(path, "cpu")
+
+
+def _print_result(result: dict) -> None:
+    c = result["comprehension"]
+    print(f"\n=== {c['headline']} ===", flush=True)
+    print(c["summary"], flush=True)
+    for w in c.get("warnings") or []:
+        print(f"  ! {w}", flush=True)
+    adv = c.get("agent_advice") or {}
+    if adv.get("available"):
+        print("Agent options:", flush=True)
+        for o in adv["options"]:
+            print(f"  - {o['label']:16s} {round(o['prob'] * 100):3d}%", flush=True)
+    elif adv.get("reason"):
+        print(f"Agent advice: {adv['reason']}", flush=True)
+
+
+def _listen_hotkey(combo: str, on_trigger) -> None:
+    if sys.platform != "win32":
+        raise RuntimeError("global hotkey listener is only supported on Windows")
+    from ctypes import wintypes
+
+    mods, vk = parse_hotkey(combo)
+    user32 = ctypes.windll.user32
+    hotkey_id = 1
+    if not user32.RegisterHotKey(None, hotkey_id, mods | 0x4000, vk):
+        raise RuntimeError(f"could not register global hotkey {combo!r} (already in use?)")
+    print(f"Listening for {combo} (Ctrl+C to quit)...", flush=True)
+    msg = wintypes.MSG()
+    try:
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
+            if msg.message == 0x0312 and msg.wParam == hotkey_id:
+                on_trigger()
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        user32.UnregisterHotKey(None, hotkey_id)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Capture a poker table and comprehend the situation.")
+    parser.add_argument("--image", help="Path to an existing screenshot image")
+    parser.add_argument("--capture", action="store_true", help="Capture the screen or window once")
+    parser.add_argument("--monitor", type=int, default=1, help="Monitor index (default 1, 0 = all)")
+    parser.add_argument("--window", help="Substring of window title to capture")
+    parser.add_argument("--hotkey", help="Global Windows hotkey to trigger capture, e.g. ctrl+alt+s")
+    parser.add_argument("--model", help="Local Ollama vision model name")
+    parser.add_argument("--host", help="Local Ollama URL (default http://127.0.0.1:11434)")
+    parser.add_argument("--run", help="Optional run name in runs/ for agent advice")
+    parser.add_argument("--milestone", help="Optional milestone id (defaults to latest)")
+    parser.add_argument("--big-blind", type=float, default=None, help="Override big blind size")
+    parser.add_argument("--server", help="Optional pokerRL server URL to also push the reading to")
+    parser.add_argument("--json", action="store_true", help="Print JSON output")
+    args = parser.parse_args(argv)
+
+    agent = _load_agent_from_args(args.run, args.milestone)
+
+    def run_once():
+        if args.image:
+            raw = Path(args.image).read_bytes()
+        else:
+            raw, _ = capture_image(monitor=args.monitor, window_title=args.window)
+        if args.server:
+            server = args.server.rstrip("/")
+            body = {
+                "image": "data:image/png;base64," + base64.b64encode(raw).decode("ascii"),
+                "model": args.model,
+                "run": args.run,
+                "milestone": args.milestone,
+                "big_blind": args.big_blind,
+            }
+            resp = httpx.post(f"{server}/api/screen/analyze", json=body, timeout=120.0)
+            resp.raise_for_status()
+            result = resp.json()
+        else:
+            result = analyze_image(raw, model=args.model, host=args.host,
+                                   agent=agent, big_blind=args.big_blind)
+        if args.json:
+            print(json.dumps(result, indent=2), flush=True)
+        else:
+            _print_result(result)
+
+    if args.hotkey:
+        _listen_hotkey(args.hotkey, lambda: _safe_run(run_once))
+    elif args.image or args.capture:
+        run_once()
+    else:
+        parser.print_help()
+
+
+def _safe_run(fn):
+    try:
+        fn()
+    except Exception as error:
+        print(f"Error ({time.strftime('%H:%M:%S')}): {error}", file=sys.stderr, flush=True)
+
+
+if __name__ == "__main__":
+    main()
