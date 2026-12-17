@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = ["numpy>=2.0", "numba>=0.61"]
 
 [project.optional-dependencies]
+agent = ["torch>=2.5"]
 dev = ["pytest", "pokerkit"]
 
 [build-system]
@@ -13,7 +14,10 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["poker_env"]
+packages = ["poker_env", "poker_agent"]
+
+[tool.setuptools.package-data]
+poker_agent = ["web/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

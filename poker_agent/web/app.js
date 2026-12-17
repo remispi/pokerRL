@@ -1,0 +1,543 @@
+"use strict";
+
+// ---- helpers ----
+
+const $ = (selector) => document.querySelector(selector);
+
+/** Build an element: h("button.primary", {onclick}, "Deal", child...) */
+function h(spec, props, ...children) {
+  const [tag, ...classes] = spec.split(".");
+  const el = document.createElement(tag || "div");
+  el.className = classes.join(" ");
+  for (const [key, value] of Object.entries(props || {})) {
+    if (value === undefined || value === null) continue;
+    if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+    else if (key === "style") Object.assign(el.style, value);
+    else if (key in el) el[key] = value;
+    else el.setAttribute(key, value);
+  }
+  el.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
+  return el;
+}
+
+function svg(tag, attributes, ...children) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attributes)) el.setAttribute(key, value);
+  el.append(...children);
+  return el;
+}
+
+async function api(url, body) {
+  const response = await fetch("/api/" + url, body === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || "something went wrong");
+  return data;
+}
+
+let toastTimer;
+function toast(message) {
+  $("#toast").textContent = message;
+  $("#toast").hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $("#toast").hidden = true; }, 5000);
+}
+
+/** Run an async handler and show its errors. */
+const guard = (f) => async (...args) => {
+  try { return await f(...args); } catch (error) { toast(error.message); }
+};
+
+const path = (...parts) => parts.map(encodeURIComponent).join("/");
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const number = (x) => Math.round(x).toLocaleString("en-US");
+const signed = (x, digits = 0) => (x > 0 ? "+" : x < 0 ? "−" : "") +
+  Math.abs(x).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+const compact = (x) => Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(x);
+const duration = (s) => s < 90 ? `${Math.round(s)} s` : s < 5400 ? `${Math.round(s / 60)} min`
+  : `${(s / 3600).toFixed(1)} h`;
+
+function showTip(event, ...content) {
+  const tip = $("#tip");
+  tip.replaceChildren(...content);
+  tip.hidden = false;
+  const box = tip.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(event.clientX + 14, innerWidth - box.width - 8)) + "px";
+  tip.style.top = Math.max(8, event.clientY - box.height - 12) + "px";
+}
+const hideTip = () => { $("#tip").hidden = true; };
+
+// ---- the poker table ----
+
+const SUITS = { c: ["♣", "clubs"], d: ["♦", "diamonds"], h: ["♥", "hearts"], s: ["♠", "spades"] };
+const STREETS = { 0: "Preflop", 3: "Flop", 4: "Turn", 5: "River" };
+const pairs = (text) => (text || "").match(/../g) || [];
+
+function card(text) {
+  if (text === "??") return h(".card.back", { title: "hidden card" });
+  if (!text) return h(".card.empty");
+  const [symbol, name] = SUITS[text[1]];
+  const rank = text[0] === "T" ? "10" : text[0];
+  return h(".card" + ("dh".includes(text[1]) ? ".red" : ""), { title: `${rank} of ${name}` },
+    h("span", {}, rank), h("span", {}, symbol));
+}
+
+/** Draw a table state. names[p] labels seat p; seat 0 sits at the bottom. */
+function drawTable(s, names) {
+  const n = s.stacks.length;
+  const crowded = n > 4 || s.boards.length > 2 || s.holes[0].length > 4;
+  const table = h(".table" + (crowded ? ".crowded" : ""),
+    { role: "img", "aria-label": `Pot ${s.pot}, board ${s.boards.join(" and ") || "empty"}` }, h(".felt"));
+  const boards = s.boards.map((b) => h(".cards", {}, Array.from({ length: 5 }, (_, i) => card(pairs(b)[i]))));
+  table.append(h(".middle", {}, boards, h("div", {}, `Pot ${number(s.pot)}`)));
+  for (let p = 0; p < n; p++) {
+    const angle = Math.PI / 2 + (2 * Math.PI * p) / n;
+    const x = Math.cos(angle), y = Math.sin(angle), status = s.status[p];
+    const note = status === "folded" || status === "all-in" ? ` · ${status}` : "";
+    table.append(h(".seat" + (s.seat === p ? ".turn" : "") + (status === "folded" ? ".folded" : ""),
+      { style: { left: 50 + 43 * x + "%", top: 50 + 37 * y + "%" } },
+      h(".cards", {}, pairs(s.holes[p]).map(card)),
+      h(".plate", {},
+        h("div", {}, names[p], " ", s.button === p && h("span.dealer", { title: "button" }, "D")),
+        h(".muted", {}, number(s.stacks[p]) + (s.done ? ` (${signed(s.rewards[p])})` : note)))));
+    if (s.bets[p] && !s.done) {
+      table.append(h(".bet", { style: { left: 50 + 24 * x + "%", top: 50 + (n === 2 ? 15.5 : 17) * y + "%" } },
+        number(s.bets[p])));
+    }
+  }
+  return table;
+}
+
+function drawOptions(step) {
+  if (!step.options) {
+    return h("p.muted", {}, step.action ? "Probabilities are only recorded for the agent's own decisions." : "");
+  }
+  return h("div", {}, step.options.map((o) => h(".option" + (o.label === step.action ? ".chosen" : ""), {},
+    h("span", {}, o.label), h(".bar", {}, h("i", { style: { width: o.prob * 100 + "%" } })),
+    h("span", {}, Math.round(o.prob * 100) + "%"))));
+}
+
+/** Step through a recorded hand. */
+function replayer(steps, names) {
+  let at = 0, timer = null;
+  const stage = h("div"), caption = h("h2", { style: { marginTop: "16px" }, "aria-live": "polite" });
+  const choices = h("div", { style: { minHeight: "170px" } });
+  const slider = h("input", { type: "range", min: 0, max: steps.length - 1, "aria-label": "Step",
+    style: { flex: "1" }, oninput: () => { stop(); go(+slider.value); } });
+  const play = h("button", { onclick: () => { timer ? stop() : start(); } }, "Play");
+  function stop() { clearInterval(timer); timer = null; play.textContent = "Play"; }
+  function start() {
+    if (at === steps.length - 1) go(0);
+    play.textContent = "Pause";
+    timer = setInterval(() => {
+      if (at >= steps.length - 1 || !stage.isConnected) stop();
+      else go(at + 1);
+    }, 1300);
+  }
+  function go(i) {
+    at = Math.max(0, Math.min(steps.length - 1, i));
+    slider.value = at;
+    const s = steps[at];
+    stage.replaceChildren(drawTable(s, names));
+    caption.textContent = s.done
+      ? "Result: " + names.map((name, p) => `${name} ${signed(s.rewards[p])}`).join(", ")
+      : `${names[s.seat]}: ${s.action}`;
+    choices.replaceChildren(drawOptions(s));
+  }
+  go(0);
+  return h("div", {}, stage,
+    h(".row", {},
+      h("button", { onclick: () => { stop(); go(at - 1); }, "aria-label": "Previous step" }, "←"), play,
+      h("button", { onclick: () => { stop(); go(at + 1); }, "aria-label": "Next step" }, "→"), slider),
+    caption, choices);
+}
+
+// ---- state ----
+
+const app = { tab: "play", run: null, data: null, milestone: null, game: null };
+
+async function loadRuns() {
+  const runs = await api("runs");
+  if (!runs.some((r) => r.name === app.run)) app.run = runs[0]?.name ?? null;
+  $("#run").replaceChildren(...runs.map((r) => h("option", { value: r.name, selected: r.name === app.run },
+    r.name + (r.running ? " (training)" : ""))));
+  $(".run").hidden = !runs.length;
+}
+
+async function loadRun() {
+  app.data = app.run ? await api(path("runs", app.run)) : null;
+}
+
+const seatNames = (n, first, other) =>
+  [first, ...Array.from({ length: n - 1 }, (_, i) => n === 2 ? other : `${other} ${i + 1}`)];
+
+function nothingYet() {
+  return h(".panel", {}, h("h2", {}, "No agent yet"),
+    h("p", {}, "Train one first. Its first milestone appears within a minute."),
+    h("button.primary", { onclick: () => show("training") }, "Go to training"));
+}
+
+// ---- play ----
+
+function viewPlay() {
+  const milestones = app.data?.milestones ?? [];
+  if (!milestones.length) return nothingYet();
+  const rules = app.data.config.rules, n = rules.num_players;
+  const names = seatNames(n, "You", "Agent");
+  const stage = h("div"), controls = h(".controls"), log = h("ol.log");
+  const score = h("div", {}, h("p.muted", {}, "No hands played yet."));
+  let busy = false, street = null;
+
+  function note(text, kind = "li") {
+    log.append(h(kind, {}, text));
+    log.scrollTop = log.scrollHeight;
+  }
+
+  async function showReply(reply, fresh) {
+    if (fresh) { log.replaceChildren(); street = null; }
+    for (const s of reply.steps) {
+      const here = STREETS[(s.boards[0] ?? "").length / 2] ?? `Street ${s.street + 1}`;
+      if (here !== street) note(here, "li.street");
+      street = here;
+      if (s.seat !== 0) {
+        stage.replaceChildren(drawTable(s, names));
+        controls.replaceChildren(h("p.muted", {}, `${names[s.seat]} is thinking…`));
+        await wait(500);
+      }
+      note(`${names[s.seat]}: ${s.action}`);
+    }
+    const s = reply.now;
+    stage.replaceChildren(drawTable(s, names));
+    if (s.done) {
+      const won = s.rewards[0];
+      note(h("strong", {}, won ? `You ${won < 0 ? "lose" : "win"} ${number(Math.abs(won))}` : "You break even"));
+    }
+    if (reply.hands) {
+      score.replaceChildren(h(".tiles", {},
+        h("div", {}, h(".muted", {}, "Result"), h(".big", {}, `${signed(reply.net, 1)} BB`)),
+        h("div", {}, h(".muted", {}, "Hands"), h(".big", {}, number(reply.hands)))));
+    }
+    controls.replaceChildren(s.done ? afterHand() : yourMove(reply));
+  }
+
+  const send = guard(async (url, body, fresh) => {
+    if (busy) return;
+    busy = true;
+    const inputs = [...controls.querySelectorAll("button, input"), select];
+    inputs.forEach((b) => { b.disabled = true; });
+    try {
+      const reply = await api(url, body);
+      if (reply.game) app.game = reply.game;
+      await showReply(reply, fresh);
+    } finally {
+      inputs.forEach((b) => { b.disabled = false; });
+      busy = false;
+    }
+  });
+  const act = (kind, amount = 0) => send(path("games", app.game, "act"), { kind, amount }, false);
+  const begin = () => send("games", { run: app.run, milestone: select.value }, true);
+
+  function yourMove({ legal, now }) {
+    const buttons = [];
+    if (legal.can_fold) buttons.push(h("button", { onclick: () => act("fold") }, "Fold"));
+    buttons.push(h("button", { onclick: () => act("call") },
+      legal.to_call ? `Call ${number(legal.to_call)}` : "Check"));
+    if (!legal.max_raise_to) return h(".row", {}, buttons);
+    const { min_raise_to: lo, max_raise_to: hi } = legal, facing = Math.max(...now.bets);
+    const clamp = (x) => Math.max(lo, Math.min(hi, Math.round(x)));
+    const slider = h("input", { type: "range", min: lo, max: hi, value: lo, "aria-label": "Bet size" });
+    const box = h("input", { type: "number", min: lo, max: hi, value: lo, "aria-label": "Bet amount",
+      style: { width: "100px" } });
+    const go = h("button.primary", { onclick: () => act("raise", clamp(+box.value)) });
+    const set = (x, typing) => {
+      const value = clamp(x);
+      slider.value = value;
+      if (!typing) box.value = value;
+      go.textContent = value === now.bets[0] + now.stacks[0] ? `All-in ${number(value)}`
+        : `${facing ? "Raise to" : "Bet"} ${number(value)}`;
+    };
+    slider.addEventListener("input", () => set(+slider.value));
+    box.addEventListener("input", () => set(+box.value, true));
+    box.addEventListener("change", () => set(+box.value));
+    set(lo);
+    const ofPot = (f) => facing + f * (now.pot + legal.to_call);
+    const sizes = [["Min", lo], ["½ pot", ofPot(0.5)], ["Pot", ofPot(1)], ["Max", hi]];
+    return h("div", {}, h(".row", {}, buttons, go),
+      lo < hi && h(".row", { style: { marginTop: "12px" } }, slider, box,
+        sizes.map(([name, x]) => h("button", { onclick: () => set(x) }, name))));
+  }
+
+  function afterHand() {
+    return h(".row", {},
+      h("button.primary", { onclick: () => send(path("games", app.game, "deal"), {}, true) }, "Next hand"),
+      h("button", { onclick: guard(async () => {
+        const { steps } = await api(path("games", app.game, "review"));
+        stage.replaceChildren(replayer(steps, names));
+      }) }, "Review with the agent's cards"));
+  }
+
+  const select = h("select", { onchange: begin, "aria-label": "Opponent" },
+    [...milestones].reverse().map((m) => h("option", { value: m.id }, m.title)));
+  controls.append(h("p.muted", {}, "Pick an opponent and deal. Earlier milestones are weaker."),
+    h("button.primary", { onclick: begin }, "Deal me in"));
+  const nobody = Array(n).fill(0), start = rules.starting_stack;
+  stage.append(drawTable({ stacks: nobody.map((_, p) => Array.isArray(start) ? start[p] : start),
+    holes: nobody.map(() => ""), boards: [], bets: nobody, status: nobody.map(() => "live"), pot: 0,
+    seat: -1, button: -1, done: false }, names));
+  return h(".split", {},
+    h(".panel", {}, stage, controls),
+    h(".stack", {},
+      h(".panel", {}, h("h2", {}, "Opponent"), select,
+        h("p.muted", { style: { margin: "10px 0 0" } },
+          `${n} players, blinds ${rules.small_blind}/${rules.big_blind}. Stacks start fresh each hand.`)),
+      h(".panel", {}, h("h2", {}, "Session"), score),
+      h(".panel", {}, h("h2", {}, "This hand"), log)));
+}
+
+// ---- replays ----
+
+function viewReplays() {
+  const milestones = app.data?.milestones ?? [];
+  if (!milestones.length) return nothingYet();
+  let hand = 0, game = null, data = null, request = 0;
+  const main = h(".stack"), list = h("ul.milestones");
+
+  function draw() {
+    const games = Object.keys(data.games);
+    if (!games.includes(game)) game = games[0];
+    const hands = data.games[game];
+    hand = Math.min(hand, hands.length - 1);
+    const n = hands[hand].steps[0].stacks.length;
+    const names = game === "against itself" ? Array.from({ length: n }, (_, p) => `Agent ${"ABCDEFGHIJ"[p]}`)
+      : seatNames(n, "Agent", "Equity bot");
+    main.replaceChildren(
+      h(".panel", {}, h("h2", {}, data.title),
+        h("p.muted", {}, "Every milestone gets the same cards, so switch milestones to see how the play changes."),
+        h(".row", { style: { marginBottom: "8px" } },
+          games.map((g) => h("button", { "aria-pressed": String(g === game),
+            onclick: () => { game = g; draw(); } }, g[0].toUpperCase() + g.slice(1))),
+          h("label", {}, "Hand ", h("select", { onchange: (e) => { hand = +e.target.value; draw(); } },
+            hands.map((_, i) => h("option", { value: i, selected: i === hand }, String(i + 1)))))),
+        replayer(hands[hand].steps, names)),
+      data.opening ? h(".panel", {}, h("h2", {}, "First decision with each starting hand"),
+        openingChart(data.opening)) : "");
+  }
+
+  const open = guard(async (id) => {
+    app.milestone = id;
+    list.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.id === id)));
+    const mine = ++request;
+    const reply = await api(path("runs", app.run, "milestones", id));
+    if (mine === request) { data = reply; draw(); }
+  });
+
+  list.append(...milestones.map((m) => h("li", {}, h("button", { "data-id": m.id, onclick: () => open(m.id) },
+    m.title, h("small", {}, m.hands ? `${number(m.hands)} hands, ${duration(m.seconds)}` : "before training")))));
+  open(milestones.some((m) => m.id === app.milestone) ? app.milestone : milestones.at(-1).id);
+  return h(".split", {}, main, h(".panel", {}, h("h2", {}, "Milestones"), list));
+}
+
+function openingChart({ size, cells }) {
+  const grid = h(".grid", { style: { gridTemplateColumns: `repeat(${size}, 1fr)` }, onmouseleave: hideTip });
+  for (const [name, fold, call, raise] of cells) {
+    const a = raise * 100, b = a + call * 100;
+    const text = `raise ${Math.round(a)}%, call ${Math.round(call * 100)}%, fold ${Math.round(fold * 100)}%`;
+    grid.append(h(".cell", { role: "img", "aria-label": `${name}: ${text}`, style: {
+      background: `linear-gradient(90deg, var(--s2) ${a}%, var(--s1) ${a}% ${b}%, var(--fold) ${b}%)` },
+    onmousemove: (e) => showTip(e, h("strong", {}, name), h("div", {}, text)) }, name));
+  }
+  const legend = [["Raise", "--s2"], ["Call", "--s1"], ["Fold", "--fold"]].map(([name, color]) =>
+    h("span", {}, h("i", { style: { background: `var(${color})` } }), name));
+  return h("div", {}, h(".legend", {}, legend), grid,
+    h("p.muted", { style: { margin: "10px 0 0" } }, "Suited hands are above the diagonal, offsuit below."));
+}
+
+// ---- training ----
+
+const BOTS = [["random", "Random bot"], ["caller", "Calling bot"], ["shover", "All-in bot"],
+  ["equity", "Equity bot"]];
+
+function ticks(lo, hi, count) {
+  const raw = (hi - lo) / count || 1, power = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map((m) => m * power).find((s) => s >= raw);
+  const out = [];
+  for (let i = Math.ceil(lo / step); i * step <= hi; i++) out.push(i * step);
+  return out;
+}
+
+/** Line chart with a crosshair. series: [{name, color, points: [[x, y, note]]}] */
+function lineChart(series, { zero, format, label }) {
+  const width = 720, height = 280, left = 56, right = series.length > 1 ? 96 : 16, top = 12, bottom = 30;
+  const all = series.flatMap((s) => s.points);
+  if (!all.length) return h("p.muted", {}, "Waiting for the first results.");
+  const ys = all.map((p) => p[1]).concat(zero ? [0] : []);
+  const maxX = Math.max(...all.map((p) => p[0]), 1);
+  const pad = (Math.max(...ys) - Math.min(...ys) || 1) * 0.06;
+  const lo = Math.min(...ys) - pad, hi = Math.max(...ys) + pad;
+  const X = (x) => left + (x / maxX) * (width - left - right);
+  const Y = (y) => top + ((hi - y) / (hi - lo)) * (height - top - bottom);
+  const root = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": label });
+  for (const v of ticks(lo, hi, 5)) {
+    root.append(svg("line", { x1: left, x2: width - right, y1: Y(v), y2: Y(v), stroke: "var(--grid)" }),
+      svg("text", { x: left - 8, y: Y(v) + 4, "text-anchor": "end" }, format(v)));
+  }
+  for (const v of ticks(0, maxX, 5)) {
+    root.append(svg("text", { x: X(v), y: height - 8, "text-anchor": "middle" }, compact(v)));
+  }
+  if (zero) {
+    root.append(svg("line", { x1: left, x2: width - right, y1: Y(0), y2: Y(0), stroke: "var(--muted)",
+      "stroke-width": 1.5, "stroke-dasharray": "6 4" }));
+  }
+  const labels = [];
+  for (const s of series) {
+    if (!s.points.length) continue;
+    root.append(svg("polyline", { points: s.points.map((p) => `${X(p[0])},${Y(p[1])}`).join(" "),
+      fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    const [x, y] = s.points.at(-1);
+    root.append(svg("circle", { cx: X(x), cy: Y(y), r: 4, fill: s.color, stroke: "var(--surface)",
+      "stroke-width": 2 }));
+    labels.push({ y: Y(y), text: s.name });
+  }
+  if (series.length > 1) {  // end labels, pushed apart so that they never overlap
+    labels.sort((a, b) => a.y - b.y);
+    labels.forEach((l, i) => { if (i) l.y = Math.max(l.y, labels[i - 1].y + 15); });
+    let limit = height - bottom;
+    for (const l of [...labels].reverse()) { l.y = Math.min(l.y, limit); limit = l.y - 15; }
+    for (const l of labels) root.append(svg("text", { class: "name", x: width - right + 10, y: l.y + 4 }, l.text));
+  }
+  const cross = svg("line", { y1: top, y2: height - bottom, stroke: "var(--muted)", visibility: "hidden" });
+  root.append(cross);
+  const xs = [...new Set(all.map((p) => p[0]))];
+  root.addEventListener("mousemove", (event) => {
+    const box = root.getBoundingClientRect();
+    const at = (((event.clientX - box.left) / box.width) * width - left) / (width - left - right) * maxX;
+    const x = xs.reduce((best, v) => Math.abs(v - at) < Math.abs(best - at) ? v : best);
+    cross.setAttribute("x1", X(x));
+    cross.setAttribute("x2", X(x));
+    cross.setAttribute("visibility", "visible");
+    showTip(event, h("strong", {}, `${number(x)} hands`), ...series.map((s) => {
+      const p = s.points.find((q) => q[0] === x);
+      return p ? h("div", {}, h("span.legend", { style: { margin: 0 } }, h("span", {},
+        h("i", { style: { background: s.color } }), `${s.name}: ${format(p[1])}${p[2] ?? ""}`))) : "";
+    }));
+  });
+  root.addEventListener("mouseleave", () => { cross.setAttribute("visibility", "hidden"); hideTip(); });
+  return root;
+}
+
+function startForm() {
+  const numeric = (value, min, max) => h("input", { type: "number", value, min, max, required: true,
+    style: { width: "90px" } });
+  const name = h("input", { type: "text", required: true, placeholder: "e.g. six-max", maxLength: 60 });
+  const minutes = numeric(15, 1, 10000), players = numeric(2, 2, 10), stack = numeric(100, 2, 10000);
+  return h("form.row", { onsubmit: guard(async (event) => {
+    event.preventDefault();
+    const button = event.target.querySelector("button");
+    button.disabled = true;
+    button.textContent = "Starting…";
+    try {
+      const reply = await api("train", { name: name.value, minutes: +minutes.value, players: +players.value,
+        stack: +stack.value });
+      while (!(await api(path("train", reply.name))).ready) await wait(1000);
+      app.run = reply.name;
+      await refresh(true);
+    } finally {
+      button.disabled = false;
+      button.textContent = "Start training";
+    }
+  }) }, h("label", {}, "Name ", name), h("label", {}, "Minutes ", minutes), h("label", {}, "Players ", players),
+  h("label", {}, "Stack in BB ", stack), h("button.primary", { type: "submit" }, "Start training"));
+}
+
+function viewTraining() {
+  const status = h(".stack", { id: "status" });
+  updateTraining(status);
+  return h(".stack", {}, status, h(".panel", {}, h("h2", {}, "Train a new agent"), startForm()));
+}
+
+function updateTraining(target) {
+  const run = app.data;
+  if (!run) { target.replaceChildren(); return; }
+  const last = run.metrics.at(-1) ?? { hands: 0, seconds: 0 };
+  const speed = run.metrics.findLast((m) => m.hands_per_second)?.hands_per_second;
+  const series = BOTS.map(([key, name], i) => ({ name, color: `var(--s${i + 1})`,
+    points: run.metrics.filter((m) => m.results?.[key])
+      .map((m) => [m.hands, m.results[key][0], ` ± ${number(m.results[key][1])}`]) }));
+  const variety = run.metrics.filter((m) => m.entropy !== undefined).map((m) => [m.hands, m.entropy]);
+  const tile = (name, value) => h("div", {}, h(".muted", {}, name), h(".big", {}, value));
+  const stop = guard(async () => {
+    await api("train/stop", { name: run.name });
+    toast("Stopping after a final evaluation.");
+    await refresh(true);
+  });
+  const resume = guard(async () => {
+    await api("train", { name: run.name, minutes: 15, resume: true });
+    toast("Training continues for 15 minutes.");
+    await refresh(true);
+  });
+  target.replaceChildren(
+    h(".panel", {},
+      h(".row", { style: { marginBottom: "16px" } }, h("h2", { style: { margin: 0, flex: 1 } }, run.name),
+        run.running
+          ? h("button", { onclick: stop, disabled: run.stopping }, run.stopping ? "Stopping…" : "Stop training")
+          : h("button", { onclick: resume }, "Train 15 more minutes")),
+      run.failed && h("p", { role: "alert" }, `⚠ Training failed: ${run.failed}`),
+      h(".tiles", {}, tile("Status", run.running ? "Training" : "Idle"), tile("Hands played", compact(last.hands)),
+        tile("Training time", duration(last.seconds)), tile("Hands per second", speed ? compact(speed) : "–"))),
+    h(".panel", {}, h("h2", {}, "Winnings against fixed opponents"),
+      h("p.muted", {}, "Big blinds won per 100 hands, by hands trained. Above the dashed zero line, the agent wins."),
+      h(".legend", {}, series.map((s) => h("span", {}, h("i", { style: { background: s.color } }), s.name))),
+      lineChart(series, { zero: true, format: (v) => signed(v), label: "Winnings per 100 hands against each bot" })),
+    h(".panel", {}, h("h2", {}, "How varied its play is"),
+      h("p.muted", {}, "Entropy of its choices, by hands trained. It falls as the agent commits to a style."),
+      lineChart([{ name: "Entropy", color: "var(--s1)", points: variety }],
+        { format: (v) => v.toFixed(2), label: "Policy entropy during training" })),
+    h(".panel", {}, h("h2", {}, "Milestones"), h(".scroll", {}, h("table.data", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Milestone"), h("th.n", {}, "Time"),
+        BOTS.map(([, name]) => h("th.n", {}, name)), h("th", {}, ""))),
+      h("tbody", {}, run.milestones.map((m) => h("tr", {}, h("td", {}, m.title), h("td.n", {}, duration(m.seconds)),
+        BOTS.map(([key]) => h("td.n", {},
+          m.results[key] ? `${signed(m.results[key][0])} ± ${number(m.results[key][1])}` : "")),
+        h("td", {}, h("button", { onclick: () => { app.milestone = m.id; show("replays"); } }, "Watch")))))))));
+}
+
+// ---- navigation ----
+
+const VIEWS = { play: viewPlay, replays: viewReplays, training: viewTraining };
+
+function show(tab) {
+  app.tab = tab;
+  history.replaceState(null, "", "#" + tab);
+  hideTip();
+  document.querySelectorAll("nav button").forEach((b) =>
+    b.dataset.tab === tab ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current"));
+  $("#main").replaceChildren(VIEWS[tab]());
+}
+
+async function refresh(redraw) {
+  await loadRuns();
+  await loadRun();
+  if (redraw) show(app.tab);
+  else if ($("#status")) updateTraining($("#status"));
+}
+
+document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", guard(async () => {
+  await loadRun();
+  show(b.dataset.tab);
+})));
+$("#run").addEventListener("change", guard(async (event) => {
+  app.run = event.target.value;
+  app.milestone = null;
+  await loadRun();
+  show(app.tab);
+}));
+setInterval(() => {
+  // Leave the charts alone while someone is reading a tooltip.
+  if (app.tab === "training" && !document.hidden && $("#tip").hidden) refresh(false).catch(() => {});
+}, 5000);
+guard(async () => {
+  const tab = location.hash.slice(1);
+  if (tab in VIEWS) app.tab = tab;
+  await refresh(true);
+})();

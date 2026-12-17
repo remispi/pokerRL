@@ -145,6 +145,7 @@ class Table:
     rake = property(lambda self: int(self._s[E.RAKE]))
     stacks = property(lambda self: self._seats(E.STACK))
     bets = property(lambda self: self._seats(E.BET), doc="Chips put in on this street.")
+    statuses = property(lambda self: self._seats(E.STATUS), doc="0 live, 1 folded, 2 all-in, 3 out.")
     rewards = property(lambda self: self._seats(E.REWARD), doc="Net chips, once done.")
 
     def hole(self, seat: int) -> str:

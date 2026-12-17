@@ -1,15 +1,50 @@
 # pokerRL
 
-A fast, exact poker environment for reinforcement learning, with configurable house rules.
+A fast, exact poker environment with configurable house rules, an agent that learns it by self-play,
+and a local web UI to play against the agent and watch it improve.
 
 ```
 pip install -r requirements.txt
-python -m pytest        # 101 tests, a couple of minutes
-python benchmark.py
+pip install torch --index-url https://download.pytorch.org/whl/cu128    # NVIDIA GPU
+python -m poker_agent.server                                            # http://127.0.0.1:8000
 ```
+
+Without an NVIDIA GPU, use `pip install torch`; training works but is much slower.
+`python -m pytest` runs the tests and `python benchmark.py` measures the environment.
 
 The first run compiles the engine, which takes about a minute; after that it is cached. On Windows,
 keep the virtual environment on a short path: Numba fails to load from paths near 260 characters.
+
+## The agent
+
+```
+python -m poker_agent.train --name heads-up --minutes 15
+python -m poker_agent.train --name heads-up --minutes 30 --resume    # total minutes, not extra
+python -m poker_agent.train --name six-max --players 6 --stack 50
+python -m poker_agent.train --name plo --rules my_rules.json         # any Rules.to_json() file
+```
+
+Training can also be started, stopped and continued from the UI. `--help` lists every setting.
+
+**How it learns.** One network plays every seat at 4,096 tables and improves with PPO. At a quarter of
+the tables it faces earlier versions of itself, so that it keeps beating old strategies. The network
+treats the four suits alike by design. During training only, a second network (the critic) sees all
+the cards in order to tell good decisions from good luck; the player never does.
+
+**Milestones.** At 0, 10K, 30K, 100K, 300K... hands, the first time it beats each bot (confirmed on
+fresh hands), and at the end,
+the run saves the agent, its results, its opening strategy, and 16 recorded hands. Every milestone
+plays the same deals, so the recordings can be compared. Files are in `runs/<name>/milestones/`, and
+`runs/` is not committed.
+
+**Results** are in big blinds won per 100 hands against four fixed bots, with a 95% margin of error.
+Every deal is played from each seat, which cancels most of the card luck. The equity bot is the only
+one that plays sensibly. Beating bots does not mean the agent is hard to exploit: a strong player
+may still find holes that these numbers do not show.
+
+**The UI** has three tabs. *Play* deals you in against any milestone and can review a finished hand
+with the agent's cards and probabilities. *Replays* steps through milestone recordings. *Training*
+shows progress. It only accepts connections from your own computer.
 
 ## Many tables, for training
 

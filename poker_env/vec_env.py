@@ -227,6 +227,27 @@ def decode(amounts, actions, kinds, values):
         values[i] = amounts[i, a] if 0 <= a < amounts.shape[1] else 0
 
 
+@njit(cache=True, error_model="numpy", parallel=True)
+def write_privileged(S, R, seat, out):
+    """Hidden information relative to each acting seat: the other hands, then every board to come."""
+    n = R[R_PLAYERS]
+    base = DECK + n * R[R_HOLE]
+    width = R[R_BOARD_AFTER + R[R_STREETS] - 1]
+    for i in prange(len(S)):
+        s = S[i]
+        out[i] = 0
+        if seat[i] < 0:
+            continue
+        for k in range(1, n):
+            p = (seat[i] + k) % n
+            if s[STATUS + p] == LIVE or s[STATUS + p] == ALL_IN:
+                for c in range(R[R_HOLE]):
+                    out[i, 52 * (k - 1) + s[HOLE + p * MAX_HOLE + c]] = 1
+        for b in range(R[R_BOARDS]):
+            for c in range(width):
+                out[i, 52 * (n - 1 + b) + s[base + width * b + c]] = 1
+
+
 def seed_states(seed, n) -> np.ndarray:
     return np.random.SeedSequence(seed).generate_state(n, np.uint64)
 
@@ -241,15 +262,21 @@ class VecPoker:
     With ``auto_reset`` a finished table deals its next hand within the same ``step``; rewards and
     done describe the hand that ended, everything else the new one. With ``copy=False`` the
     returned arrays are reused by the next call, which is faster but overwrites earlier results.
+
+    ``duplicate=k`` gives each group of k consecutive tables the same button and, hand after hand,
+    the same cards. Rotating the players through the seats of a group cancels most of the luck.
     """
 
     def __init__(self, rules: Rules = Rules(), num_tables: int = 1024, *, seed: int | None = None,
                  raise_sizes=(0.5, 1.0), history: int = 12, auto_reset: bool = True,
-                 threads: int | None = None, copy: bool = True):
+                 threads: int | None = None, copy: bool = True, duplicate: int = 1):
         if num_tables < 1:
             raise ValueError("num_tables must be positive")
         if not 0 <= history <= rules.history_size:
             raise ValueError("history must be between 0 and rules.history_size")
+        if duplicate < 1 or num_tables % duplicate:
+            raise ValueError("num_tables must be a multiple of duplicate")
+        self.duplicate = duplicate
         sizes = tuple(sorted(raise_sizes))
         if any(x < 0 for x in sizes):
             raise ValueError("raise_sizes must not be negative")
@@ -284,6 +311,7 @@ class VecPoker:
 
     def _seed(self, seed):
         words = seed_states(seed, 2 * self.num_tables)
+        words = words[np.arange(len(words)) // self.duplicate * self.duplicate]
         self._rng = words[: self.num_tables].copy()
         # Spread the first button evenly over the seats.
         self._S[:, E.BUTTON] = words[self.num_tables :] % np.uint64(self.rules.num_players)
@@ -384,6 +412,29 @@ class VecPoker:
             bounds = E.legal(s, self._R) if s[E.TO_ACT] == seat else (0, 0, 0)
             write_obs(s, self._R, seat, self.history, bounds, row)
         return out
+
+    def privileged(self) -> np.ndarray:
+        """What the acting seats must NOT know: the other live hands and the full boards to come.
+
+        Only for training a critic, which judges decisions afterwards and never makes them.
+        """
+        n, boards = self.rules.num_players, self.rules.boards
+        out = np.zeros((self.num_tables, 52 * (n - 1 + boards)), dtype=np.float32)
+        numba.set_num_threads(self.threads)
+        write_privileged(self._S, self._R, self._seat, out)
+        return out
+
+    def load(self, tables) -> Step:
+        """Replace every table with a copy of the given ``Table`` objects (one per table)."""
+        if len(tables) != self.num_tables or any(t.rules != self.rules for t in tables):
+            raise ValueError("need one table per slot, with the same rules")
+        for i, table in enumerate(tables):
+            self._S[i] = table._s
+            self._rng[i] = table._rng[0]
+        self._started = True
+        self._rewards[:] = 0
+        self._done[:] = self._S[:, E.DONE]
+        return self._output()
 
     @property
     def raise_amounts(self) -> np.ndarray:
