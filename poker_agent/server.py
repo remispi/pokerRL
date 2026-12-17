@@ -1,6 +1,7 @@
 """Local web UI: ``python -m poker_agent.server``, then open http://127.0.0.1:8000
 
-Play against any saved agent, replay milestone gameplay, and follow, start or stop training.
+Play against any saved agent, get its advice on a hand, test it against people, replay milestone
+gameplay, and follow, start or stop training.
 Only this computer can reach it.
 """
 
@@ -19,9 +20,10 @@ from urllib.parse import unquote, urlsplit
 
 import numpy as np
 
-from poker_env import CALL, FOLD, RAISE, VecPoker
+from poker_env import CALL, FOLD, RAISE, Table, VecPoker
 
-from . import train
+from . import humans, train
+from .advice import advise
 from .model import Agent
 from .snapshots import options, state
 
@@ -98,11 +100,20 @@ class Game:
                                "options": choices})
             self.out = self.env.step(np.array([choice]))
         table = self.env.table(0)
-        now, legal, unit = state(table), table.legal, self.agent.rules.effective_min_bet
+        now = state(table)
         if table.done:
             self.hands += 1
             self.net += table.rewards[HUMAN]
             self.steps.append({**now, "action": None, "options": None})
+        self._save()
+        return self.reply(shown)
+
+    def _save(self):
+        """Called whenever it is the person's turn or the hand is over."""
+
+    def reply(self, shown: int = 0) -> dict:
+        table = self.env.table(0)
+        now, legal, unit = state(table), table.legal, self.agent.rules.effective_min_bet
         return {
             "steps": [self._hide(s) for s in self.steps[shown:] if s["action"]],
             "now": self._hide(now),
@@ -123,6 +134,42 @@ class Game:
         if not self.steps or not self.steps[-1]["done"]:
             raise Problem("the hand is still running")
         return {"steps": self.steps}
+
+
+class TestGame(Game):
+    """A game that counts: every hand is saved, and can be continued after a restart."""
+
+    def __init__(self, test: humans.HumanTest, player: str):
+        super().__init__(test.agent, test.config["title"])
+        self.test, self.player = test, player
+        self.hands, self.net = test.total(player)
+        self.id = None
+        saved = test.progress(player)
+        if saved:
+            self.id, self.steps = saved["id"], saved["steps"]
+            self.out = self.env.load([Table._from_row(
+                self.agent.rules, np.array(saved["row"], dtype=np.int32),
+                np.array([saved["rng"]], dtype=np.uint64))])
+
+    @property
+    def playing(self) -> bool:
+        return self.out is not None and self.out.seat[0] >= 0
+
+    def deal(self) -> dict:
+        if not self.playing:
+            self.id = humans.new_id()
+        return super().deal()
+
+    def _save(self):
+        if self.steps and self.steps[-1]["done"]:
+            self.test.finish(self.player, self.id, self.steps)
+        else:
+            self.test.save_progress(self.player, {
+                "id": self.id, "steps": self.steps, "row": self.env._S[0].tolist(),
+                "rng": int(self.env._rng[0])})
+
+    def review(self) -> dict:
+        raise Problem("hands of a test can only be reviewed in its results")
 
 
 # ---- runs ----
@@ -156,6 +203,8 @@ class App:
         self.games: dict[str, Game] = {}
         self.trainers: dict[str, subprocess.Popen] = {}
         self.summaries: dict[tuple, dict] = {}
+        self.tests: dict[str, humans.HumanTest] = {}
+        self.advisers: dict[tuple, Agent] = {}
         self.lock = threading.Lock()
 
     def running(self, folder: Path) -> bool:
@@ -198,13 +247,105 @@ class App:
         name, number = str(body.get("run")), str(body.get("milestone"))
         data = self.milestone(name, number)
         agent = Agent.load(run_folder(name) / "milestones" / f"{number}.pt", self.device)
-        game, key = Game(agent, data["title"]), secrets.token_hex(8)
+        game = Game(agent, data["title"])
         with self.lock:
-            while len(self.games) >= MAX_GAMES:
-                self.games.pop(next(iter(self.games)))
-            self.games[key] = game
+            key = self._seat(game)
         with game.lock:
             return {"game": key, **game.deal()}
+
+    def _seat(self, game: Game) -> str:
+        key = secrets.token_hex(8)
+        while len(self.games) >= MAX_GAMES:
+            self.games.pop(next(iter(self.games)))
+        self.games[key] = game
+        return key
+
+    # ---- advice ----
+
+    def advice(self, body: dict) -> dict:
+        name, number = str(body.get("run")), str(body.get("milestone"))
+        self.milestone(name, number)  # checks the names
+        path = run_folder(name) / "milestones" / f"{number}.pt"
+        key = (str(path), path.stat().st_mtime_ns)
+        if key not in self.advisers:
+            self.advisers.clear()
+            self.advisers[key] = Agent.load(path, self.device)
+        hole, board, button, stacks, actions = (
+            body.get(k) for k in ("hole", "board", "button", "stacks", "actions"))
+        whole = lambda x: type(x) is int and 0 <= x <= 10**8  # noqa: E731
+        if not (isinstance(hole, str) and isinstance(board, str) and whole(button)
+                and isinstance(stacks, list) and all(map(whole, stacks))
+                and isinstance(actions, list) and len(actions) <= 200
+                and all(isinstance(a, dict) and whole(a.get("amount", 0)) for a in actions)):
+            raise Problem("describe the hand with your cards, the board, the stacks and the moves")
+        moves = [{"kind": a.get("kind"), "amount": a.get("amount", 0)} for a in actions]
+        try:
+            return advise(self.advisers[key], hole, board, button, stacks, moves)
+        except (ValueError, KeyError, IndexError) as error:
+            raise Problem(str(error)) from None
+
+    # ---- tests against people ----
+
+    def test(self, name: str) -> humans.HumanTest:
+        with self.lock:
+            if name not in self.tests:
+                folder = humans.FOLDER / name
+                if not humans.valid_name(name) or not (folder / "test.json").exists():
+                    raise Problem("no such test", 404)
+                self.tests[name] = humans.HumanTest(folder)
+            return self.tests[name]
+
+    def list_tests(self) -> list[str]:
+        files = sorted(humans.FOLDER.glob("*/test.json"), key=lambda f: f.stat().st_mtime, reverse=True)
+        return [f.parent.name for f in files]
+
+    def new_test(self, body: dict) -> dict:
+        name, target = str(body.get("name", "")).strip(), body.get("target")
+        if not humans.valid_name(name):
+            raise Problem("give the test a name made of letters, digits, spaces, dashes or dots")
+        if type(target) is not int or not 2 <= target <= 1_000_000:
+            raise Problem("choose between 2 and 1,000,000 hands per level")
+        run, number = str(body.get("run")), str(body.get("milestone"))
+        data = self.milestone(run, number)
+        with self.lock:
+            if (humans.FOLDER / name).exists():
+                raise Problem("a test with this name already exists")
+            self.tests[name] = humans.HumanTest.create(
+                name, run_folder(run) / "milestones" / f"{number}.pt",
+                {"run": run, "milestone": number, "title": data["title"], "target": target})
+        return {"name": name}
+
+    def new_player(self, test: str, body: dict) -> dict:
+        name, level = " ".join(str(body.get("name", "")).split()), body.get("level")
+        note = " ".join(str(body.get("note") or "").split())
+        if not 1 <= len(name) <= 40 or not name.isprintable() or len(note) > 200:
+            raise Problem("the name must have 1 to 40 characters, the note at most 200")
+        if level not in humans.LEVELS:
+            raise Problem("choose a level")
+        try:
+            return {"id": self.test(test).add_player(name, level, note)}
+        except ValueError as error:
+            raise Problem(str(error)) from None
+
+    def sit(self, name: str, body: dict) -> dict:
+        """Take a seat in a test, back in the same hand if one was left unfinished."""
+        test, player = self.test(name), body.get("player")
+        if not isinstance(player, str) or player not in test.players:
+            raise Problem("no such player", 404)
+        with self.lock:
+            key = next((k for k, g in self.games.items() if isinstance(g, TestGame)
+                        and g.test is test and g.player == player), None)
+            if key is None:  # one game per player, however many windows are open
+                key = self._seat(TestGame(test, player))
+            game = self.games[key]
+        with game.lock:
+            return {"game": key, **(game.reply() if game.playing else game.deal())}
+
+    def test_hand(self, name: str, hand: str) -> dict:
+        test = self.test(name)
+        if hand not in test.offsets:
+            raise Problem("no such hand", 404)
+        return test.hand(hand)
 
     def game(self, key: str) -> Game:
         if key not in self.games:
@@ -274,6 +415,12 @@ class App:
                 return self.milestone(name, number)
             case ["train", name]:
                 return self.training_state(name)
+            case ["tests"]:
+                return self.list_tests()
+            case ["tests", name]:
+                return self.test(name).report()
+            case ["tests", name, "hands", hand]:
+                return self.test_hand(name, hand)
             case ["games", key, "review"]:
                 game = self.game(key)
                 with game.lock:
@@ -292,6 +439,14 @@ class App:
                 game = self.game(key)
                 with game.lock:
                     return game.act(str(body.get("kind")), body.get("amount", 0))
+            case ["advice"]:
+                return self.advice(body)
+            case ["tests"]:
+                return self.new_test(body)
+            case ["tests", name, "players"]:
+                return self.new_player(name, body)
+            case ["tests", name, "sit"]:
+                return self.sit(name, body)
             case ["train"]:
                 return self.start_training(body)
             case ["train", "stop"]:

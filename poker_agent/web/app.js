@@ -54,6 +54,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const number = (x) => Math.round(x).toLocaleString("en-US");
 const signed = (x, digits = 0) => (x > 0 ? "+" : x < 0 ? "−" : "") +
   Math.abs(x).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+const chips = (x) => x.toLocaleString("en-US", { maximumFractionDigits: 2 });
 const compact = (x) => Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(x);
 const duration = (s) => s < 90 ? `${Math.round(s)} s` : s < 5400 ? `${Math.round(s / 60)} min`
   : `${(s / 3600).toFixed(1)} h`;
@@ -90,7 +91,7 @@ function drawTable(s, names) {
   const table = h(".table" + (crowded ? ".crowded" : ""),
     { role: "img", "aria-label": `Pot ${s.pot}, board ${s.boards.join(" and ") || "empty"}` }, h(".felt"));
   const boards = s.boards.map((b) => h(".cards", {}, Array.from({ length: 5 }, (_, i) => card(pairs(b)[i]))));
-  table.append(h(".middle", {}, boards, h("div", {}, `Pot ${number(s.pot)}`)));
+  table.append(h(".middle", {}, boards, h("div", {}, `Pot ${chips(s.pot)}`)));
   for (let p = 0; p < n; p++) {
     const angle = Math.PI / 2 + (2 * Math.PI * p) / n;
     const x = Math.cos(angle), y = Math.sin(angle), status = s.status[p];
@@ -100,10 +101,10 @@ function drawTable(s, names) {
       h(".cards", {}, pairs(s.holes[p]).map(card)),
       h(".plate", {},
         h("div", {}, names[p], " ", s.button === p && h("span.dealer", { title: "button" }, "D")),
-        h(".muted", {}, number(s.stacks[p]) + (s.done ? ` (${signed(s.rewards[p])})` : note)))));
+        h(".muted", {}, chips(s.stacks[p]) + (s.done ? ` (${signed(s.rewards[p])})` : note)))));
     if (s.bets[p] && !s.done) {
       table.append(h(".bet", { style: { left: 50 + 24 * x + "%", top: 50 + (n === 2 ? 15.5 : 17) * y + "%" } },
-        number(s.bets[p])));
+        chips(s.bets[p])));
     }
   }
   return table;
@@ -180,11 +181,8 @@ function nothingYet() {
 
 // ---- play ----
 
-function viewPlay() {
-  const milestones = app.data?.milestones ?? [];
-  if (!milestones.length) return nothingYet();
-  const rules = app.data.config.rules, n = rules.num_players;
-  const names = seatNames(n, "You", "Agent");
+/** A live game: the table, the buttons for the person in seat 0, the log and the score. */
+function gameArea(names, { afterHand, locks = [] }) {
   const stage = h("div"), controls = h(".controls"), log = h("ol.log");
   const score = h("div", {}, h("p.muted", {}, "No hands played yet."));
   let busy = false, street = null;
@@ -211,7 +209,9 @@ function viewPlay() {
     stage.replaceChildren(drawTable(s, names));
     if (s.done) {
       const won = s.rewards[0];
-      note(h("strong", {}, won ? `You ${won < 0 ? "lose" : "win"} ${number(Math.abs(won))}` : "You break even"));
+      const lost = won < 0, you = names[0] === "You";
+      note(h("strong", {}, won ? `${names[0]} ${lost ? (you ? "lose" : "loses") : (you ? "win" : "wins")} ${number(Math.abs(won))}`
+        : "Break even"));
     }
     if (reply.hands) {
       score.replaceChildren(h(".tiles", {},
@@ -224,7 +224,7 @@ function viewPlay() {
   const send = guard(async (url, body, fresh) => {
     if (busy) return;
     busy = true;
-    const inputs = [...controls.querySelectorAll("button, input"), select];
+    const inputs = [...controls.querySelectorAll("button, input"), ...locks];
     inputs.forEach((b) => { b.disabled = true; });
     try {
       const reply = await api(url, body);
@@ -236,7 +236,6 @@ function viewPlay() {
     }
   });
   const act = (kind, amount = 0) => send(path("games", app.game, "act"), { kind, amount }, false);
-  const begin = () => send("games", { run: app.run, milestone: select.value }, true);
 
   function yourMove({ legal, now }) {
     const buttons = [];
@@ -268,17 +267,24 @@ function viewPlay() {
         sizes.map(([name, x]) => h("button", { onclick: () => set(x) }, name))));
   }
 
-  function afterHand() {
-    return h(".row", {},
-      h("button.primary", { onclick: () => send(path("games", app.game, "deal"), {}, true) }, "Next hand"),
-      h("button", { onclick: guard(async () => {
-        const { steps } = await api(path("games", app.game, "review"));
-        stage.replaceChildren(replayer(steps, names));
-      }) }, "Review with the agent's cards"));
-  }
+  return { stage, controls, log, score, send };
+}
 
+function viewPlay() {
+  const milestones = app.data?.milestones ?? [];
+  if (!milestones.length) return nothingYet();
+  const rules = app.data.config.rules, n = rules.num_players;
+  const names = seatNames(n, "You", "Agent");
+  const begin = () => send("games", { run: app.run, milestone: select.value }, true);
   const select = h("select", { onchange: begin, "aria-label": "Opponent" },
     [...milestones].reverse().map((m) => h("option", { value: m.id }, m.title)));
+  const afterHand = () => h(".row", {},
+    h("button.primary", { onclick: () => send(path("games", app.game, "deal"), {}, true) }, "Next hand"),
+    h("button", { onclick: guard(async () => {
+      const { steps } = await api(path("games", app.game, "review"));
+      stage.replaceChildren(replayer(steps, names));
+    }) }, "Review with the agent's cards"));
+  const { stage, controls, log, score, send } = gameArea(names, { afterHand, locks: [select] });
   controls.append(h("p.muted", {}, "Pick an opponent and deal. Earlier milestones are weaker."),
     h("button.primary", { onclick: begin }, "Deal me in"));
   const nobody = Array(n).fill(0), start = rules.starting_stack;
@@ -293,6 +299,300 @@ function viewPlay() {
           `${n} players, blinds ${rules.small_blind}/${rules.big_blind}. Stacks start fresh each hand.`)),
       h(".panel", {}, h("h2", {}, "Session"), score),
       h(".panel", {}, h("h2", {}, "This hand"), log)));
+}
+
+// ---- advice ----
+
+const emptyHand = () => ({ hole: [], board: [], moves: [], button: 0 });
+
+/** Describe a hand move by move; the agent says what it would do whenever it is your turn. */
+function viewAdvice() {
+  const milestones = app.data?.milestones ?? [];
+  if (!milestones.length) return nothingYet();
+  const rules = app.data.config.rules, n = rules.num_players;
+  if (rules.boards > 1 || rules.start_street || !rules.big_blind) {
+    return h(".panel", {}, h("p", {}, "Advice only works for games with blinds and one board."));
+  }
+  const names = seatNames(n, "You", "Opponent"), trained = [].concat(rules.starting_stack);
+  if (app.advice?.run !== app.run) {
+    app.advice = { run: app.run, ...emptyHand(), blind: rules.big_blind,
+      stacks: names.map((_, p) => trained[p] ?? trained[0]) };
+  }
+  const a = app.advice;
+  const scale = () => a.blind / rules.big_blind;  // the person's chips per agent chip
+  const mine = (x) => Math.round(x * scale() * 100) / 100;
+  const theirs = (x) => Math.round(x / scale());
+  let limit = 0, request = 0;
+
+  const stage = h("div"), answer = h("div", { "aria-live": "polite" }), slots = h(".row"), picker = h(".picker");
+  const log = h("ol.log");
+  const boardSize = rules.board_cards.reduce((x, y) => x + y, 0);
+
+  const card52 = new Map();
+  const ranks = [..."23456789TJQKA"].filter((r) => "23456789TJQKA".indexOf(r) >= "23456789TJQKA".indexOf(rules.lowest_rank)).reverse();
+  for (const suit of "shdc") {
+    for (const rank of ranks) {
+      const [symbol, name] = SUITS[suit], text = rank === "T" ? "10" : rank;
+      const b = h("button" + ("dh".includes(suit) ? ".red" : ""), { "aria-label": `${text} of ${name}`,
+        onclick: () => {
+          if (a.hole.length < rules.hole_cards) a.hole.push(rank + suit);
+          else if (a.board.length < limit) a.board.push(rank + suit);
+          update();
+        } }, h("div", {}, text), h("div", {}, symbol));
+      card52.set(rank + suit, b);
+      picker.append(b);
+    }
+  }
+  picker.style.gridTemplateColumns = `repeat(${ranks.length}, 1fr)`;
+
+  function drawCards() {
+    const slot = (list, i, active) => list[i]
+      ? h("button.slot", { title: "Remove this card", "aria-label": `Remove ${list[i]}`,
+        onclick: () => { list.splice(i, 1); update(); } }, card(list[i]))
+      : h(".slot" + (active ? ".active" : ""), {}, card(""));
+    const holeDone = a.hole.length === rules.hole_cards;
+    slots.replaceChildren(
+      h("div", {}, h(".muted", {}, "Your cards"), h(".cards", {}, Array.from({ length: rules.hole_cards },
+        (_, i) => slot(a.hole, i, i === a.hole.length)))),
+      h("div", {}, h(".muted", {}, "Board"), h(".cards", {}, Array.from({ length: boardSize },
+        (_, i) => slot(a.board, i, holeDone && i >= a.board.length && i < limit)))));
+    const full = holeDone && a.board.length >= limit;
+    for (const [name, b] of card52) b.disabled = full || a.hole.includes(name) || a.board.includes(name);
+  }
+
+  const label = (o) => o.kind === "fold" ? "Fold" : o.kind === "call" ? (o.amount ? `Call ${chips(mine(o.amount))}` : "Check")
+    : o.allIn ? `All-in ${chips(mine(o.amount))}` : `${o.facing ? "Raise to" : "Bet"} ${chips(mine(o.amount))}`;
+
+  function moveButtons({ legal, now }) {
+    const facing = Math.max(...now.bets), seat = now.seat;
+    const move = (kind, amount) => {
+      a.moves.push({ kind, amount, text: `${names[seat]}: ${label({ kind, amount, facing,
+        allIn: amount === now.bets[seat] + now.stacks[seat] }).toLowerCase()}` });
+      update();
+    };
+    const buttons = [legal.can_fold && h("button", { onclick: () => move("fold", 0) }, "Fold"),
+      h("button", { onclick: () => move("call", legal.to_call) }, label({ kind: "call", amount: legal.to_call }))];
+    if (!legal.max_raise_to) return h(".row", {}, buttons);
+    const lo = legal.min_raise_to, hi = legal.max_raise_to;
+    const box = h("input", { type: "number", step: "any", value: mine(lo), required: true,
+      "aria-label": "Total bet", style: { width: "110px" } });
+    return h(".row", {}, buttons, h("form.row", { onsubmit: (event) => {
+      event.preventDefault();
+      const amount = theirs(+box.value);
+      if (amount < lo || amount > hi) toast(`Here that must be from ${chips(mine(lo))} to ${chips(mine(hi))} in total.`);
+      else move("raise", amount);
+    } }, h("button", { type: "submit" }, facing ? "Raise to" : "Bet"), box),
+    lo < hi && h("button", { onclick: () => move("raise", hi) },
+      (hi === now.bets[seat] + now.stacks[seat] ? "All-in " : "Maximum ") + chips(mine(hi))));
+  }
+
+  function decision(reply) {
+    const { now, options } = reply, facing = Math.max(...now.bets);
+    const shown = options.map((o) => ({ ...o, label: label({ ...o, facing,
+      allIn: o.amount === now.bets[0] + now.stacks[0] }) })).sort((x, y) => y.prob - x.prob);
+    const best = shown[0];
+    const strange = a.stacks.some((s, p) => Math.abs(theirs(s) / (trained[p] ?? trained[0]) - 1) > 0.2);
+    return [h(".muted", {}, "The agent's most likely move"), h(".big", {}, best.label),
+      h("p.muted", {}, best.prob > 0.95 ? "It almost always does this here."
+        : `It mixes its play: it does this ${Math.round(best.prob * 100)}% of the time.`),
+      strange && h("p", { role: "note" }, "⚠ The agent only trained with stacks of " +
+        `${chips(trained[0] / rules.big_blind)} big blinds, so treat this as a guess.`) || "",
+      drawOptions({ options: shown, action: best.label }),
+      h("h2", { style: { marginTop: "16px" } }, "What did you do?"), moveButtons(reply)];
+  }
+
+  async function update() {
+    const mineRequest = ++request;
+    log.replaceChildren(...a.moves.map((m) => h("li", {}, m.text)));
+    undo.disabled = !a.moves.length;
+    drawCards();
+    if (a.hole.length < rules.hole_cards) {
+      stage.replaceChildren(drawTable({ stacks: a.stacks, holes: names.map((_, p) => p ? "" : a.hole.join("")),
+        boards: [], bets: a.stacks.map(() => 0), status: a.stacks.map(() => "live"), pot: 0, seat: -1,
+        button: a.button, done: false }, names));
+      answer.replaceChildren(h("p", {}, `Choose your ${rules.hole_cards} cards to start.`));
+      return;
+    }
+    try {
+      const reply = await api("advice", { run: app.run, milestone: select.value, hole: a.hole.join(""),
+        board: a.board.join(""), button: a.button, stacks: a.stacks.map(theirs),
+        actions: a.moves.map(({ kind, amount }) => ({ kind, amount })) });
+      if (mineRequest !== request) return;
+      const { now, need } = reply, seen = (now.boards[0] ?? "").length / 2;
+      a.board.length = Math.min(a.board.length, seen);  // after undoing moves
+      limit = seen + need;
+      drawCards();
+      stage.replaceChildren(drawTable({ ...now, done: false, pot: mine(now.pot), bets: now.bets.map(mine),
+        stacks: now.stacks.map(mine) }, names));
+      answer.replaceChildren(...(now.done ? [h("p", {}, "The betting is over. Undo a move or start a new hand.")]
+        : need ? [h("p", {}, `Now choose ${need === 1 ? "the next board card" : `${need} board cards`}.`)]
+          : now.seat === 0 ? decision(reply)
+            : [h("h2", {}, `What did ${n === 2 ? "your opponent" : names[now.seat]} do?`), moveButtons(reply)]));
+    } catch (error) {
+      if (mineRequest === request) answer.replaceChildren(h("p", { role: "alert" }, `⚠ ${error.message}`));
+    }
+  }
+
+  const restart = () => { a.moves = []; a.board = []; limit = 0; update(); };
+  const field = (text, value, set) => h("label.field", {}, text, h("input", { type: "number", min: 0, step: "any", value,
+    onchange: (event) => {
+      if (!(+event.target.value > 0)) { toast("Enter a number above zero."); event.target.value = value; return; }
+      value = +event.target.value;
+      set(value);
+      restart();
+    } }));
+  const select = h("select", { "aria-label": "Agent", onchange: () => update() },
+    [...milestones].reverse().map((m) => h("option", { value: m.id }, m.title)));
+  const undo = h("button", { onclick: () => { a.moves.pop(); update(); } }, "Undo");
+  const blinds = h("p.muted", { style: { margin: 0 } });
+  const showBlinds = () => { blinds.textContent = `Blinds ${chips(mine(rules.small_blind))}/${chips(a.blind)}` +
+    `${rules.ante ? `, ante ${chips(mine(rules.ante))}` : ""}. Changing anything here restarts the betting.`; };
+  showBlinds();
+  update();
+  return h(".split", {},
+    h(".panel", {}, stage, answer),
+    h(".stack", {},
+      h(".panel", {}, h("h2", {}, "Cards"), slots, picker),
+      h(".panel", {}, h("h2", {}, "Moves so far"), log, h(".row", { style: { marginTop: "10px" } }, undo,
+        h("button", { onclick: () => { Object.assign(a, emptyHand(), { button: a.button }); restart(); } }, "New hand"))),
+      h(".panel.fields", {}, h("h2", {}, "Game"), h("label.field", {}, "Agent", select),
+        h("label.field", {}, "Dealer button", h("select", { onchange: (e) => { a.button = +e.target.value; restart(); } },
+          names.map((name, p) => h("option", { value: p, selected: p === a.button }, name)))),
+        field("Big blind", a.blind, (x) => {  // keep the stacks the same size in big blinds
+          a.stacks = a.stacks.map((s) => Math.round((s * x / a.blind) * 100) / 100);
+          a.blind = x;
+          setTimeout(() => show("advice"));
+        }),
+        a.stacks.map((s, p) => field(p ? `${names[p]}'s stack` : "Your stack", s, (x) => { a.stacks[p] = x; })),
+        blinds),
+      h("p.muted", {}, "For studying hands away from the table. Poker sites ban this kind of help during a game.")));
+}
+
+// ---- tests against people ----
+
+const LEVELS = [["beginner", "Beginner", "plays now and then"], ["regular", "Regular", "plays most weeks"],
+  ["strong", "Strong", "wins over the long run"]];
+const result = (x) => x ? `${signed(x[0])} ± ${number(x[1])}` : "–";
+
+function viewPeople() {
+  const root = h(".stack");
+  drawPeople(root).catch((error) => toast(error.message));
+  return root;
+}
+
+async function drawPeople(root) {
+  const tests = await api("tests");
+  if (!tests.includes(app.test)) app.test = tests[0] ?? null;
+  const test = app.test ? await api(path("tests", app.test)) : null;
+  root.replaceChildren(...[
+    test && testResults(root, test, tests), test && testPlayers(root, test), test && testHands(test),
+    newTest(root)].filter(Boolean));
+}
+
+function newTest(root) {
+  const milestones = app.data?.milestones ?? [];
+  if (!milestones.length) return app.test ? null : nothingYet();
+  const name = h("input", { type: "text", required: true, maxLength: 60, placeholder: "e.g. friends" });
+  const agent = h("select", {}, [...milestones].reverse().map((m) => h("option", { value: m.id }, m.title)));
+  const target = h("input", { type: "number", min: 2, max: 1000000, value: 1000, required: true,
+    style: { width: "110px" } });
+  return h(".panel", {}, h("h2", {}, "Start a new test"),
+    h("p.muted", {}, "The agent is frozen when the test starts. No winner is declared for a level before it " +
+      "reaches its planned number of hands, because early leads are often luck."),
+    h("form.row", { onsubmit: guard(async (event) => {
+      event.preventDefault();
+      const reply = await api("tests", { name: name.value, run: app.run, milestone: agent.value, target: +target.value });
+      app.test = reply.name;
+      await drawPeople(root);
+    }) }, h("label", {}, "Name ", name), h("label", {}, `Agent from ${app.run} `, agent),
+    h("label", {}, "Hands per level ", target), h("button.primary", { type: "submit" }, "Start test")));
+}
+
+function testResults(root, test, tests) {
+  const verdicts = { players: "Players are ahead", agent: "Agent is ahead", close: "Too close to call" };
+  return h(".panel", {},
+    h(".row", { style: { marginBottom: "8px" } }, h("h2", { style: { margin: 0, flex: 1 } }, `Results: ${test.name}`),
+      tests.length > 1 && h("select", { "aria-label": "Test", onchange: guard(async (event) => {
+        app.test = event.target.value;
+        await drawPeople(root);
+      }) }, tests.map((t) => h("option", { value: t, selected: t === app.test }, t)))),
+    h("p.muted", {}, `Big blinds the players win per 100 hands against "${test.title}" from ${test.run}. ` +
+      "Below zero, the agent wins. The margin covers luck, not how typical these players are of their level."),
+    h(".scroll", {}, h("table.data", {}, h("thead", {}, h("tr", {}, h("th", {}, "Level"), h("th.n", {}, "Players"),
+      h("th.n", {}, "Hands"), h("th.n", {}, "Actual"), h("th.n", {}, "Luck removed"), h("th", {}, "Verdict"))),
+    h("tbody", {}, test.levels.map((l) => h("tr", {}, h("td", {}, l.title), h("td.n", {}, number(l.players)),
+      h("td.n", {}, `${number(l.hands)} of ${number(test.target)}`), h("td.n", {}, result(l.raw)),
+      h("td.n", {}, result(l.adjusted)),
+      h("td", {}, l.verdict ? verdicts[l.verdict] : h("span.muted", {}, "Needs more hands"))))))));
+}
+
+function testPlayers(root, test) {
+  const titles = Object.fromEntries(LEVELS);
+  const name = h("input", { type: "text", required: true, maxLength: 40, placeholder: "Name or nickname" });
+  const level = h("select", { required: true }, h("option", { value: "" }, "Choose…"),
+    LEVELS.map(([key, title, hint]) => h("option", { value: key }, `${title}: ${hint}`)));
+  const note = h("input", { type: "text", maxLength: 200, placeholder: "Optional" });
+  return h(".panel", {}, h("h2", {}, "Players"),
+    test.players.length ? h(".scroll", {}, h("table.data", {}, h("thead", {}, h("tr", {}, h("th", {}, "Player"),
+      h("th", {}, "Level"), h("th", {}, "Usual stakes"), h("th.n", {}, "Hands"), h("th.n", {}, "Actual"),
+      h("th.n", {}, "Luck removed"), h("th", {}, ""))),
+    h("tbody", {}, test.players.map((p) => h("tr", {}, h("td", {}, p.name), h("td", {}, titles[p.level]),
+      h("td", {}, p.note), h("td.n", {}, number(p.hands)), h("td.n", {}, result(p.raw)),
+      h("td.n", {}, result(p.adjusted)),
+      h("td", {}, h("button.primary", { onclick: () => playTest(root, test, p) }, "Play"))))))) : "",
+    h("form.row", { style: { marginTop: "14px" }, onsubmit: guard(async (event) => {
+      event.preventDefault();
+      await api(path("tests", test.name, "players"), { name: name.value, level: level.value, note: note.value });
+      await drawPeople(root);
+    }) }, h("label", {}, "Player ", name), h("label", {}, "Level ", level), h("label", {}, "Usual stakes ", note),
+    h("button", { type: "submit" }, "Add player")),
+    h("p.muted", { style: { margin: "10px 0 0" } },
+      "Choose the level before the first hand; it cannot be changed later. Tell players that they face a bot."));
+}
+
+function playTest(root, test, player) {
+  const names = seatNames(test.rules.num_players, player.name, "Agent");
+  const leave = guard(() => drawPeople(root));
+  const game = gameArea(names, {
+    afterHand: () => h(".row", {}, h("button.primary", { onclick: () =>
+      game.send(path("games", app.game, "deal"), {}, true) }, "Next hand"), h("button", { onclick: leave }, "Stop here")),
+  });
+  root.replaceChildren(h(".row", {}, h("h2", { style: { margin: 0, flex: 1 } }, `${player.name} in ${test.name}`),
+    h("button", { onclick: leave }, "Leave table")),
+  h(".split", {}, h(".panel", {}, game.stage, game.controls),
+    h(".stack", {}, h(".panel", {}, h("h2", {}, "So far"), game.score,
+      h("p.muted", { style: { margin: "10px 0 0" } }, "Every hand counts. If you leave, you come back to the same hand.")),
+    h(".panel", {}, h("h2", {}, "This hand"), game.log))));
+  game.send(path("tests", test.name, "sit"), { player: player.id }, true);
+}
+
+function testHands(test) {
+  if (!test.hands.length) return null;
+  const names = Object.fromEntries(test.players.map((p) => [p.id, p.name]));
+  const who = h("select", { "aria-label": "Player", onchange: draw }, h("option", { value: "" }, "Everyone"),
+    test.players.map((p) => h("option", { value: p.id }, p.name)));
+  const order = h("select", { "aria-label": "Order", onchange: draw }, h("option", { value: "" }, "Newest first"),
+    h("option", { value: "best" }, "Players' best results first"));
+  const rows = h("tbody"), viewer = h("div");
+  function draw() {
+    const hands = test.hands.filter((x) => !who.value || x.player === who.value);
+    if (order.value) hands.sort((x, y) => y.adjusted - x.adjusted);
+    rows.replaceChildren(...hands.slice(0, 50).map((x) => h("tr", {}, h("td", {}, names[x.player]),
+      h("td", {}, new Date(x.time * 1000).toLocaleString()), h("td.n", {}, signed(x.won / test.unit, 1)),
+      h("td.n", {}, signed(x.adjusted / test.unit, 1)),
+      h("td", {}, h("button", { onclick: guard(async () => {
+        const { steps } = await api(path("tests", test.name, "hands", x.id));
+        viewer.replaceChildren(replayer(steps, seatNames(steps[0].stacks.length, names[x.player], "Agent")));
+        viewer.scrollIntoView({ behavior: "smooth", block: "center" });
+      }) }, "Watch")))));
+  }
+  draw();
+  return h(".panel", {}, h("h2", {}, "Hands"),
+    h("p.muted", {}, "In big blinds. Replays show the agent's cards, so keep them from anyone still playing."),
+    viewer, h(".row", { style: { marginBottom: "8px" } }, who, order),
+    h(".scroll", { style: { maxHeight: "360px", overflowY: "auto" } }, h("table.data", {}, h("thead", {}, h("tr", {},
+      h("th", {}, "Player"), h("th", {}, "Played"), h("th.n", {}, "Actual"), h("th.n", {}, "Luck removed"),
+      h("th", {}, ""))), rows)));
 }
 
 // ---- replays ----
@@ -504,7 +804,7 @@ function updateTraining(target) {
 
 // ---- navigation ----
 
-const VIEWS = { play: viewPlay, replays: viewReplays, training: viewTraining };
+const VIEWS = { play: viewPlay, advice: viewAdvice, people: viewPeople, replays: viewReplays, training: viewTraining };
 
 function show(tab) {
   app.tab = tab;

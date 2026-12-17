@@ -42,9 +42,35 @@ Every deal is played from each seat, which cancels most of the card luck. The eq
 one that plays sensibly. Beating bots does not mean the agent is hard to exploit: a strong player
 may still find holes that these numbers do not show.
 
-**The UI** has three tabs. *Play* deals you in against any milestone and can review a finished hand
-with the agent's cards and probabilities. *Replays* steps through milestone recordings. *Training*
+**The UI** has five tabs. *Play* deals you in against any milestone and can review a finished hand
+with the agent's cards and probabilities. *Advice* and *People* are described below. *Replays* steps through milestone recordings. *Training*
 shows progress. It only accepts connections from your own computer.
+
+### Advice on a hand you enter
+
+Enter your cards, the stacks, the button and the blind in your own chips, then each move as it
+happened. On your turn the page shows what the agent would do and how often. It needs an agent trained
+for the same number of players, and it warns you when the stacks differ much from those it trained
+with. It is for studying hands away from the table: poker sites ban such help during a game.
+
+### Testing against people
+
+In *People*, start a test with one agent and a planned number of hands per level, add players as
+beginner, regular or strong, and let them take turns on this computer.
+
+- The agent is copied when the test starts, so later training does not change it.
+- Every hand counts. An unfinished hand is saved after each move and waits for its player, even after
+  a restart. The agent's cards stay hidden from players, except at showdown.
+- *Luck removed* takes out the luck of the deal. Each time cards come, the player's chance of winning
+  jumps by an amount that averages zero, so subtracting it is fair to everyone and makes the margin of
+  error smaller: in simulated hands it took about 40% fewer hands to reach the same margin. After an all-in it is the usual all-in adjustment. Luck in the agent's own random
+  choices, and in how hands clash, remains.
+- A level gets a verdict only after the planned number of hands. Expect to need thousands.
+- The margin of error covers luck in the hands played. It does not say how typical the players are of
+  their level, so use several players per level.
+
+Everything is in `human_tests/<name>/`, which is not committed because it holds people's names and
+results: `agent.pt`, `players.json` and `hands.jsonl` with every hand and all cards.
 
 ## Many tables, for training
 
