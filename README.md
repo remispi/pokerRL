@@ -60,10 +60,12 @@ with. It is for studying hands away from the table: poker sites ban such help du
 ### Reading the screen
 
 In *Screen*, capture a monitor or window (`Alt+S`), or paste/upload a screenshot of a poker table. A
-local [Ollama](https://ollama.com/) vision model (for example `ollama pull qwen2.5vl`) reads the
-cards, pot, stacks, bets, button and acting player offline, and `pokerRL` computes exact hand
-strength, draws, equity, pot odds, SPR and optional agent advice from the snapshot. You can also
-trigger captures from anywhere on Windows with a global hotkey:
+local [Ollama](https://ollama.com/) vision model (for example `ollama pull qwen2.5vl:3b` for 8 GB
+VRAM, or `ollama pull qwen2.5vl`) reads the cards, pot, stacks, bets, button and acting player
+offline — `pokerRL` restricts Ollama URLs to `127.0.0.1` / `localhost` so screenshots never leave
+your computer. `pokerRL` then computes exact hand strength, draws, equity, pot odds, SPR and
+optional agent advice from the snapshot. You can also trigger captures from anywhere on Windows with
+a global hotkey:
 
 ```
 python -m poker_agent.screen --hotkey ctrl+alt+s --server http://127.0.0.1:8000
@@ -87,6 +89,57 @@ beginner, regular or strong, and let them take turns on this computer.
 
 Everything is in `human_tests/<name>/`, which is not committed because it holds people's names and
 results: `agent.pt`, `players.json` and `hands.jsonl` with every hand and all cards.
+
+## A short lesson on reinforcement learning (as used in pokerRL)
+
+Reinforcement learning (RL) trains an agent by trial and error rather than labelled answers. At each
+decision, the agent receives an observation `obs` and legal action `mask`, samples an action
+$a \sim \pi_\theta(\cdot \mid s)$ from its policy network, and receives a chip reward $R$ when the hand
+ends (`done`). Poker is unusually demanding for RL for two reasons: **imperfect information** (your
+opponents' hole cards and future community cards are hidden) and **extreme variance** (you can make
+the mathematically right play and still lose the pot to a lucky river card).
+
+- **Actor, critic, and advantages.** Updating a policy directly from raw hand results is slow because
+  card luck drowns out skill over small batches. An actor-critic method splits the problem in two:
+  the *actor* ($\pi_\theta$) chooses actions, while a *critic* ($V_\phi$) estimates the expected
+  return from a state. The learning signal is the *advantage* $A_t$ — how much better the actual
+  outcome was than the critic expected — rather than the raw chip total.
+- **Privileged (asymmetric) critic & interleaved GAE.** Because the critic is only used during
+  training, `Agent.make_critic()` in [model.py](poker_agent/model.py) receives extra hidden planes
+  from `VecPoker.privileged()` in [vec_env.py](poker_env/vec_env.py): the live opponents' hole cards
+  and the full runout boards to come. Seeing the true cards removes deal luck from the critic's value
+  baseline without ever exposing hidden information to the acting player. Because players alternate
+  within a hand, `advantages()` in [train.py](poker_agent/train.py) walks backwards per seat to
+  compute Generalised Advantage Estimation ($\gamma = 1$, $\lambda = 0.95$) over complete hands
+  only.
+- **PPO (Proximal Policy Optimization).** `Trainer.learn()` in [train.py](poker_agent/train.py)
+  collects rollouts across 4,096 parallel tables (`steps=64`, `carry=32` so hands spanning an update
+  boundary finish and are trained on once). Rather than taking an arbitrarily large gradient step, PPO
+  forms the probability ratio $r_t(\theta) = \pi_\theta(a_t \mid s_t) / \pi_{\theta_{\text{old}}}(a_t \mid s_t)$,
+  clips the surrogate objective (`clip=0.2`), and stops the update early if KL divergence exceeds
+  `max_kl=0.03`. The critic trains with Huber loss, while a decaying **entropy bonus**
+  (`0.03` down to `0.003`) keeps the policy from collapsing to deterministic play too early, allowing
+  mixed strategies where game theory requires them.
+- **Inductive bias: suit equivariance.** In standard poker, permuting the four suits changes nothing
+  about hand strength. Instead of asking a generic MLP to rediscover that symmetry from millions of
+  hands, `Net` in [model.py](poker_agent/model.py) passes each of the four suit planes through a
+  shared per-suit subnetwork (`self.suit`) and pools across suits with `sum` and `amax` alongside
+  suit-summed rank counts. Suit symmetry holds by construction.
+- **Self-play, cycling, and why plain PPO is not enough.** Training only against fixed bots teaches
+  the agent to exploit those bots rather than play sound poker. Self-play lets the agent improve
+  against itself, and keeping 25% of tables (`past_tables=0.25`) against a rolling pool of earlier
+  checkpoints (`past_every=500,000`, `past_size=12`) guards against forgetting how to beat older
+  styles. Even so, plain PPO in imperfect-information games can drift into narrow, exploitable
+  habits — for example, after 21M hands our heads-up agent folded `22` on the button almost every
+  time (~98–99.6%) and stopped improving against `EquityBot` around 12.5M hands. That motivates the
+  next roadmap steps: training a frozen-opponent **exploiter** (approximate best response) to measure
+  how exploitable a policy really is, and replacing plain PPO with **Magnetic Mirror Descent (MMD)**
+  regularised self-play.
+- **Measuring strength honestly.** Because single-hand noise is huge, [evaluate.py](poker_agent/evaluate.py)
+  uses duplicate deals (`duplicate=n`, every deal played from every seat), reports 95% margins of
+  error in bb/100, and confirms new bot milestones on 65,536 fresh hands. Against human players,
+  [luck.py](poker_agent/luck.py) subtracts weighted equity jumps (AIVAT-style luck removal) to
+  shrink the required sample size without biasing the long-run average.
 
 ## Many tables, for training
 

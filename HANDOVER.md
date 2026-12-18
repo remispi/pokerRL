@@ -104,12 +104,12 @@ Designed to work completely offline using a local Ollama vision-language model (
    - `capture_image()` grabs the selected monitor, window, or rectangle via `mss` and normalizes to PNG (`max_edge=1600`). `prepare_image()` handles uploaded/pasted images.
 2. **VLM Extraction**:
    - `list_ollama_models()` and `pick_vision_model()` query `/api/tags` and prioritize vision models (`qwen2.5vl`, `qwen3-vl`, `llama3.2-vision`, `gemma4`, `gemma3`, `minicpm-v`, `llava`, `moondream`, `bakllava`).
-   - `read_poker_image()` sends the image to `/api/chat` with `format=READING_SCHEMA` and `temperature=0`, extracting `is_poker_table`, `hero_cards`, `board_cards`, `pot`, blinds, `button_seat`, `to_act_seat`, per-seat `stack`/`bet`/`status`/`last_action`, `confidence`, and `situation_summary`.
+   - `read_poker_image()` sends the image to `/api/chat` with `format="json"`, `keep_alive="10m"`, `options={"temperature": 0, "num_predict": 1200}`, and `timeout=180.0`, embedding the exact JSON template in `READING_PROMPT` (using plain JSON mode avoids a GBNF grammar token-loop truncation seen with `qwen2.5vl:3b`). It extracts `is_poker_table`, `hero_cards`, `board_cards`, `pot`, blinds, `button_seat`, `to_act_seat`, per-seat `stack`/`bet`/`status`/`last_action`, `confidence`, and `situation_summary`.
    - `normalize_reading()` canonicalizes card tokens (e.g. `10♥` -> `Th`), removes duplicates, validates street/board counts, and rotates seat indices so hero is always seat `0`.
 3. **Deterministic Comprehension & Snapshot Advice**:
    - `describe_hand_and_board()` evaluates exact made hand category via `poker_env.evaluator.high_value`, board texture (`rainbow`/`two-tone`/`monotone`, `paired`/`double-paired`/`trips on board`, `connected`), and draws (`flush draw`, `backdoor flush draw`, `open-ended straight draw`, `gutshot straight draw`).
    - `_snapshot_equity()` computes raw Monte Carlo equity against live/all-in opponents via `poker_agent.bots.equity`.
-   - `comprehend_situation()` calculates `positions`, `pot_bb`, `to_call`, `pot_odds`, `effective_stack_bb`, `spr`, a structured narrative summary, and an `advice_prefill` payload for the **Advice** tab.
+   - `comprehend_situation()` calculates `positions`, `pot_bb`, `to_call`, `pot_odds`, `effective_stack_bb`, `spr`, an enriched narrative summary (hand/draws/board texture, raw equity compared against pot odds, and SPR depth classification), and an `advice_prefill` payload for the **Advice** tab.
    - `table_from_snapshot()` constructs a mid-hand `Table` directly from the visual snapshot (scaling screen chips to `agent.rules.big_blind` and approximating `START`/`TOTAL` from `pot - sum(bets)`), allowing the trained `Agent` to output action probabilities even when earlier-street action history is not visible.
 4. **Global Hotkey & CLI**:
    - `python -m poker_agent.screen` supports single-image analysis (`--image`), one-shot capture (`--capture`), or a Windows system-wide hotkey listener (`--hotkey ctrl+alt+s`) via `user32.RegisterHotKey`. Passing `--server http://127.0.0.1:8000` posts captures to the web server so the **Screen** tab auto-updates.
@@ -125,7 +125,7 @@ Designed to work completely offline using a local Ollama vision-language model (
 ## 4. Setup, Running, and Testing
 
 ### Environment (Windows)
-Numba can fail to load on Windows from very long paths (near 260 characters), so keep the virtual environment on a short path such as `C:\venvs\pokerRL`:
+Numba can fail to load on Windows from very long paths (near 260 characters), so keep the virtual environment on a short path such as `C:\venvs\pokerRL` (provisioned on this machine with Python 3.13.3, CUDA PyTorch `2.11.0+cu128` on NVIDIA RTX 4060 Laptop GPU 8 GB, `numba==0.68.1`, `httpx`, `mss`, `pillow`, `pytest`, and `pokerkit`):
 
 ```powershell
 uv venv C:\venvs\pokerRL --python 3.13
@@ -135,9 +135,9 @@ uv pip install --python C:\venvs\pokerRL\Scripts\python.exe torch --index-url ht
 
 ### Launching the App
 - Double-click `start.bat` (or run `.\start.bat`), which starts `ollama serve` if Ollama is installed and not already running, opens `http://127.0.0.1:8000`, and starts `poker_agent.server` using `C:\venvs\pokerRL\Scripts\python.exe`.
-- For local screen reading, install Ollama and pull a vision model:
+- For local screen reading, Ollama `0.40.23` is installed locally with `qwen2.5vl:3b` (3.2 GB, fits comfortably in 8 GB VRAM). On a fresh setup, install Ollama and pull a vision model:
   ```powershell
-  ollama pull qwen2.5vl
+  ollama pull qwen2.5vl:3b    # fast 3.2 GB option for 8 GB VRAM (or `ollama pull qwen2.5vl`)
   ```
 - Optional OS-wide hotkey capture feeding the UI:
   ```powershell
@@ -145,10 +145,12 @@ uv pip install --python C:\venvs\pokerRL\Scripts\python.exe torch --index-url ht
   ```
 
 ### Running Tests
+The `tests/` directory contains 8 test modules: `test_against_pokerkit.py`, `test_agent.py`, `test_evaluator.py`, `test_humans.py`, `test_rules.py`, `test_screen.py` (mocks Ollama HTTP calls and capture), `test_server.py`, and `test_vec_env.py`.
 - Screen & server tests:
   ```powershell
   C:\venvs\pokerRL\Scripts\python.exe -m pytest tests/test_screen.py tests/test_server.py -v
   ```
+  (Note: `tests/test_server.py::test_bad_moves_are_refused` can occasionally flake if the untrained `000` bot folds preflop before seat 0 acts.)
 - Full test suite (~10 minutes due to exhaustive evaluator and PokerKit fuzzing checks):
   ```powershell
   C:\venvs\pokerRL\Scripts\python.exe -m pytest
@@ -156,7 +158,10 @@ uv pip install --python C:\venvs\pokerRL\Scripts\python.exe torch --index-url ht
 
 ---
 
-## 5. Current State & Planned Next Steps
+## 5. Current State, Git Branches & Planned Next Steps
+
+- **RL primer**: See `README.md` (*A short lesson on reinforcement learning (as used in pokerRL)*) for a conceptual walkthrough linking PPO, the privileged critic, suit equivariance, self-play, and evaluation to the codebase.
+- **Git & branches**: `main` and `training` are synced at the latest tip and pushed to `origin/main` (alongside `origin/fast-env`); `origin/environment` and the earlier contributor's commits are left untouched. New commits list only `Rémi <84082813+remispi@users.noreply.github.com>` as author. `runs/` and `human_tests/` are git-ignored.
 
 - **Current baseline (`runs/heads-up/`, 21,331,456 hands, 25 min, 100 BB heads-up)**:
   - Milestone `008.json` results (bb/100 ± 95% margin): random `+225 ± 20`, caller `+284 ± 14`, shover `+64 ± 15`, equity `+40 ± 12`.
