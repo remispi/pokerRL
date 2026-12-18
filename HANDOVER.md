@@ -126,6 +126,25 @@ Designed to work completely offline using a local Ollama vision-language model (
 - Endpoints cover `/api/runs/*`, `/api/games/*`, `/api/advice`, `/api/tests/*`, `/api/train/*`, `/api/exploits/*`, and `/api/screen/{status,latest,analyze}`.
 - `app.js` renders 6 tabs (**Play**, **Advice**, **Screen**, **People**, **Replays**, **Training**) without external JS frameworks; **Training** includes launching/monitoring exploiter runs.
 
+### Recent Code Review, Bug Fixes & Optimizations
+
+- **Training & Evaluation Precision/Speed (`model.py`, `train.py`, `exploit.py`, `evaluate.py`, `vec_env.py`)**:
+  - Enabled CUDA TF32 matmul precision and `bfloat16` autocast (`autocast_context()`) for policy/critic forward & backward passes while keeping `masked_log_probs()`, GAE, and losses in `float32`.
+  - Added a reusable zero-allocation `bool` buffer for `VecPoker.privileged(dtype=np.bool_)` (4× smaller host-to-device transfers).
+  - Evaluated the critic only on learner/required seats during `Exploiter.learn()` and past-pool `Trainer.learn()`.
+  - Guarded empty minibatches and single-decision batches (`unbiased=False`), `best.pt` updates until `hands > 0`, and `evaluate_detailed(..., deals=1)` margins, and removed unnecessary OpenMP barrier overhead from `vec_env.decode`.
+- **Equity & Luck Kernels (`bots.py`, `luck.py`)**:
+  - Switched non-Omaha hand evaluations inside `bots.equity` and `luck` to precomputed bitmask `evaluate_masks`, added exact `_share_zero` / `_share_pairs` and Fisher-Yates `_share_mc` kernels without large `argpartition` allocations, and added per-hand street equity caching in `Luck.jumps()`.
+- **Screen Reading, Server & UI (`screen.py`, `advice.py`, `server.py`, `web/app.js`)**:
+  - Fixed `table_from_snapshot()` when hero has `0` chips, distributed `prior_pot` remainders evenly, aligned board deck placement with `engine.py`, clamped scaled chip values to `MAX_CHIPS`, and clamped `opponents` in `_snapshot_equity()`.
+  - Upgraded `_snapshot_equity()` to 20,000 samples (exact 990-combo enumeration on heads-up river), distinguished `double gutshot straight draw` in `_straight_draws()`, cached compiled `Rules`/`VecPoker(1)` instances in `advice.single_env`, and eliminated double PNG encoding in `capture_image()`.
+  - Fixed `server.read_metrics()` so long exploit runs retain all `"sampled"` evaluation points, guarded `advisers` (4-entry LRU), `summaries`, and `games` lookups with `self.lock`, and gated 5-second UI polling in `app.js` (`updateExploits`) with a data signature so replay playback is not reset.
+- **Measured Benchmark Improvements** (on RTX 4060 Laptop GPU under external host GPU load):
+  - `Luck.equity` preflop (20 calls): `233.2 ms -> 9.82 ms/call` (**23.8× faster**); flop: `1.12 ms -> 0.27 ms/call` (**4.2× faster**).
+  - `EquityBot` vs `CallBot` (1,024 duplicate deals): `432 -> 10,106 hands/s` (**23.4× faster**).
+  - `screen._snapshot_equity` flop: `88.5 ms/call` (4k samples) -> `2.16 ms/call` (20k samples, **40.9× faster**).
+  - End-to-end GPU updates (4 updates at 4,096 tables): `Trainer` `2,031 -> 3,098 hands/s` (**1.53× faster**); `Exploiter` `2,399 -> 4,960 hands/s` (**2.07× faster**).
+
 ---
 
 ## 4. Setup, Running, and Testing
@@ -156,8 +175,7 @@ The `tests/` directory contains 9 test modules: `test_against_pokerkit.py`, `tes
   ```powershell
   C:\venvs\pokerRL\Scripts\python.exe -m pytest tests/test_screen.py tests/test_server.py -v
   ```
-  (Note: `tests/test_server.py::test_bad_moves_are_refused` can occasionally flake if the untrained `000` bot folds preflop before seat 0 acts.)
-- Full test suite (~10 minutes due to exhaustive evaluator and PokerKit fuzzing checks):
+- Full test suite (~10 minutes on idle CPU due to exhaustive evaluator and PokerKit fuzzing checks):
   ```powershell
   C:\venvs\pokerRL\Scripts\python.exe -m pytest
   ```

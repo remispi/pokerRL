@@ -255,3 +255,40 @@ def test_server_screen_endpoints(call, monkeypatch):  # noqa: F811
 
     assert call("/api/screen/analyze", {"image": "%%%not-base64%%%"})[0] == 400
     assert call("/api/advice", {"pad": "x" * 12000})[0] == 400
+
+
+def test_snapshot_edge_cases_and_straight_draws():
+    from poker_env import engine as E
+
+    rules = holdem(num_players=2)
+    agent = Agent(rules, width=32, device="cpu")
+    # Zero stack forces hero all-in -> table.done is True and snapshot advice is unavailable.
+    t_allin = screen.table_from_snapshot(
+        rules, button=0, pot=61, board="Ks7s2d", hero_hole="AsTh",
+        stacks=[0, 970], bets=[10, 10], statuses=["live", "live"], to_act=0,
+    )
+    assert t_allin.done
+    assert sum(t_allin._s[E.TOTAL : E.TOTAL + 2]) == t_allin._s[E.POT]
+    deck = t_allin._s[E.DECK : E.DECK + rules.deck_size].tolist()
+    assert deck[2 * rules.hole_cards : 2 * rules.hole_cards + 3] == t_allin._s[E.BOARD : E.BOARD + 3].tolist()
+
+    zero_reading = screen.normalize_reading(_sample_reading(
+        hero_seat=0, button_seat=0, to_act_seat=0,
+        seats=[
+            {"seat": 0, "name": "Hero", "stack": 0, "bet": 10, "status": "live", "cards": ["As", "Th"], "last_action": ""},
+            {"seat": 1, "name": "Villain", "stack": 970, "bet": 10, "status": "live", "cards": ["??", "??"], "last_action": ""},
+        ],
+    ))
+    comp = screen.comprehend_situation(zero_reading, agent=agent)
+    assert not comp["agent_advice"]["available"]
+
+    # High opponent count clamps safely and HU river royal flush is exact 1.0.
+    eq10 = screen._snapshot_equity(["As", "Ah"], ["Ks", "7s", "2d"], opponents=10, samples=200)
+    assert 0.0 <= eq10 <= 1.0
+    assert screen._snapshot_equity(["As", "Ks"], ["Qs", "Js", "Ts", "2c", "3d"], opponents=1) == pytest.approx(1.0)
+
+    # Straight draws: OESD (8-9-T-J), double gutshot (5-7-8-9-J), and one-way gutshots (A-2-3-4 / J-Q-K-A).
+    assert screen.describe_hand_and_board(["Jc", "Tc"], ["9d", "8h", "2s"])["draws"] == ["open-ended straight draw"]
+    assert screen.describe_hand_and_board(["Jc", "9d"], ["8h", "7s", "5c"])["draws"] == ["double gutshot straight draw"]
+    assert screen.describe_hand_and_board(["As", "2c"], ["3d", "4h", "9c"])["draws"] == ["gutshot straight draw"]
+    assert screen.describe_hand_and_board(["As", "Kd"], ["Qc", "Jh", "2s"])["draws"] == ["gutshot straight draw"]

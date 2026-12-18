@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import functools
 import io
 import json
 import os
@@ -22,15 +23,16 @@ from urllib.parse import urlsplit
 import httpx
 import mss
 import numpy as np
+from numba import njit
 from PIL import Image
 
-from poker_env import Rules, Table, VecPoker
+from poker_env import Rules, Table
 from poker_env import engine as E
 from poker_env.cards import RANKS, SUITS, cards as parse_cards
-from poker_env.evaluator import high_value, straight_table
-from poker_env.rules import CATEGORIES
+from poker_env.evaluator import _bit, _mask, evaluate_masks, high_value, straight_table
+from poker_env.rules import CATEGORIES, MAX_CHIPS, MAX_HOLE
 
-from .bots import equity as estimate_equity
+from .advice import single_env
 from .model import Agent
 from .snapshots import options as format_options
 
@@ -256,13 +258,9 @@ def list_windows() -> list[dict]:
     return windows
 
 
-def prepare_image(image_bytes: bytes, max_edge: int = 1600) -> tuple[bytes, dict]:
-    """Decode image bytes, downscale if larger than ``max_edge``, and re-encode as PNG."""
-    try:
-        img = Image.open(io.BytesIO(image_bytes))
+def _encode_pil_image(img: Image.Image, max_edge: int = 1600) -> tuple[bytes, dict]:
+    if img.mode != "RGB":
         img = img.convert("RGB")
-    except Exception as error:
-        raise ValueError(f"could not read image: {error}") from error
     w, h = img.size
     if max(w, h) > max_edge:
         scale = max_edge / max(w, h)
@@ -270,6 +268,18 @@ def prepare_image(image_bytes: bytes, max_edge: int = 1600) -> tuple[bytes, dict
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue(), {"width": img.width, "height": img.height}
+
+
+def prepare_image(image_bytes: bytes, max_edge: int = 1600) -> tuple[bytes, dict]:
+    """Decode image bytes, downscale if larger than ``max_edge``, and re-encode as PNG."""
+    try:
+        img = Image.open(io.BytesIO(image_bytes))
+        img.load()
+        if img.format == "PNG" and img.mode == "RGB" and max(img.size) <= max_edge:
+            return image_bytes, {"width": img.width, "height": img.height}
+    except Exception as error:
+        raise ValueError(f"could not read image: {error}") from error
+    return _encode_pil_image(img, max_edge=max_edge)
 
 
 def _clamp_box(box: dict, desktop: dict) -> dict:
@@ -314,9 +324,7 @@ def capture_image(*, monitor: int = 1, hwnd: int | None = None, window_title: st
                    "width": int(m["width"]), "height": int(m["height"])}
         shot = sct.grab(box)
         img = Image.frombytes("RGB", shot.size, shot.rgb)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    png, meta = prepare_image(buf.getvalue(), max_edge=max_edge)
+    png, meta = _encode_pil_image(img, max_edge=max_edge)
     return png, {**meta, "box": box, "title": matched_title}
 
 
@@ -559,27 +567,24 @@ def hand_class(hole: list[str]) -> str | None:
 
 
 def _straight_draws(rank_mask: int) -> list[str]:
-    draws = []
-    wheel_mask = (1 << 12) | 0b1111
-    has_oesd = False
-    has_gutshot = False
-    windows = [0b11111 << r for r in range(9)] + [wheel_mask]
+    windows = [0b11111 << r for r in range(9)] + [(1 << 12) | 0b1111]
+    outs = set()
     for w in windows:
-        hits = (rank_mask & w).bit_count()
-        if hits == 4:
-            # Open-ended if the missing rank is at either end (excluding wheel/broadway one-sided).
-            missing = w & ~rank_mask
-            low_bit = w & -w
-            high_bit = 1 << (w.bit_length() - 1)
-            if w != wheel_mask and (missing == low_bit or missing == high_bit) and w != (0b11111 << 8):
-                has_oesd = True
-            else:
-                has_gutshot = True
-    if has_oesd:
-        draws.append("open-ended straight draw")
-    elif has_gutshot:
-        draws.append("gutshot straight draw")
-    return draws
+        missing = w & ~rank_mask
+        if missing.bit_count() == 1:
+            outs.add(missing)
+    if not outs:
+        return []
+    if len(outs) >= 2:
+        has_oesd = any((rank_mask & (0b1111 << r)) == (0b1111 << r) for r in range(9))
+        return ["open-ended straight draw" if has_oesd else "double gutshot straight draw"]
+    return ["gutshot straight draw"]
+
+
+@functools.lru_cache(maxsize=16)
+def _compiled_holdem(num_players: int):
+    rules = Rules(num_players=num_players)
+    return rules, rules.compile(), straight_table(rules)
 
 
 def describe_hand_and_board(hole: list[str], board: list[str]) -> dict:
@@ -607,10 +612,10 @@ def describe_hand_and_board(hole: list[str], board: list[str]) -> dict:
             out["board_texture"].append("connected")
 
     if len(hole) == 2 and len(board) in (3, 4, 5):
-        rules = Rules(num_players=2)
+        _, compiled, straights = _compiled_holdem(2)
         h_arr = np.array(parse_cards("".join(hole)), dtype=np.int64)
         b_arr = np.array(parse_cards("".join(board)), dtype=np.int64)
-        val = int(high_value(h_arr, b_arr, rules.compile(), straight_table(rules)))
+        val = int(high_value(h_arr, b_arr, compiled, straights))
         cat = CATEGORIES[val >> 20]
         out["made_hand"] = cat.replace("_", " ")
         if len(board) in (3, 4):
@@ -628,23 +633,104 @@ def describe_hand_and_board(hole: list[str], board: list[str]) -> dict:
     return out
 
 
-def _snapshot_equity(hole: list[str], board: list[str], opponents: int, samples: int = 4000) -> float | None:
+@njit(cache=True)
+def _exact_hu_river_equity(hole, board, R, T):
+    """Exact heads-up river equity over all 990 opponent combos."""
+    known = np.int64(0)
+    hmask = np.int64(0)
+    for c in hole:
+        known |= np.int64(1) << c
+        hmask |= _bit(c)
+    bmask = np.int64(0)
+    for c in board:
+        known |= np.int64(1) << c
+        bmask |= _bit(c)
+    avail = np.zeros(52, np.int64)
+    m = 0
+    for c in range(52):
+        if not ((known >> c) & 1):
+            avail[m] = c
+            m += 1
+    hm = hmask | bmask
+    mine = evaluate_masks(_mask(hm, 0), _mask(hm, 1), _mask(hm, 2), _mask(hm, 3), R, T)
+    total = 0.0
+    for i in range(m - 1):
+        bi = bmask | _bit(avail[i])
+        for j in range(i + 1, m):
+            om = bi | _bit(avail[j])
+            v = evaluate_masks(_mask(om, 0), _mask(om, 1), _mask(om, 2), _mask(om, 3), R, T)
+            if mine > v:
+                total += 1.0
+            elif mine == v:
+                total += 0.5
+    return total / (m * (m - 1) // 2)
+
+
+@njit(cache=True)
+def _mc_hand_equity(hole, board, opponents, samples, R, T):
+    """Monte Carlo hold'em equity with partial Fisher-Yates draws."""
+    known = np.int64(0)
+    hmask = np.int64(0)
+    for c in hole:
+        known |= np.int64(1) << c
+        hmask |= _bit(c)
+    bmask0 = np.int64(0)
+    for c in board:
+        known |= np.int64(1) << c
+        bmask0 |= _bit(c)
+    rest = np.zeros(52, np.int64)
+    m = 0
+    for c in range(52):
+        if not ((known >> c) & 1):
+            rest[m] = c
+            m += 1
+    pool = rest[:m].copy()
+    missing_board = 5 - len(board)
+    need = missing_board + 2 * opponents
+    x = np.uint64(20261217)
+    total = 0.0
+    for _ in range(samples):
+        for j in range(need):
+            x ^= x << np.uint64(13)
+            x ^= x >> np.uint64(7)
+            x ^= x << np.uint64(17)
+            k = j + np.int64(x >> np.uint64(33)) % (m - j)
+            tmp = pool[j]
+            pool[j] = pool[k]
+            pool[k] = tmp
+        bmask = bmask0
+        for j in range(missing_board):
+            bmask |= _bit(pool[j])
+        hm = hmask | bmask
+        mine = evaluate_masks(_mask(hm, 0), _mask(hm, 1), _mask(hm, 2), _mask(hm, 3), R, T)
+        best = -1
+        ties = 0
+        idx = missing_board
+        for _ in range(opponents):
+            om = bmask | _bit(pool[idx]) | _bit(pool[idx + 1])
+            idx += 2
+            v = evaluate_masks(_mask(om, 0), _mask(om, 1), _mask(om, 2), _mask(om, 3), R, T)
+            if v > best:
+                best, ties = v, 1
+            elif v == best:
+                ties += 1
+        if mine > best:
+            total += 1.0
+        elif mine == best:
+            total += 1.0 / (ties + 1)
+    return total / samples
+
+
+def _snapshot_equity(hole: list[str], board: list[str], opponents: int, samples: int = 20_000) -> float | None:
     if len(hole) != 2 or len(board) not in (0, 3, 4, 5) or opponents < 1:
         return None
-    rules = Rules(num_players=min(10, opponents + 1))
-    s = np.zeros((1, E.row_size(rules)), dtype=np.int32)
-    h_vals = parse_cards("".join(hole))
-    b_vals = parse_cards("".join(board))
-    for k, c in enumerate(h_vals):
-        s[0, E.HOLE + k] = c
-    for k, c in enumerate(b_vals):
-        s[0, E.BOARD + k] = c
-    s[0, E.BOARD_LEN] = len(b_vals)
-    s[0, E.STATUS : E.STATUS + opponents + 1] = E.LIVE
-    out = np.zeros(1, dtype=np.float64)
-    estimate_equity(s, rules.compile(), straight_table(rules),
-                    np.array([0], dtype=np.int64), np.array([20261217], dtype=np.uint64), samples, out)
-    return float(out[0])
+    opponents = min(9, opponents)
+    _, compiled, straights = _compiled_holdem(opponents + 1)
+    h_arr = np.array(parse_cards("".join(hole)), dtype=np.int64)
+    b_arr = np.array(parse_cards("".join(board)), dtype=np.int64)
+    if len(board) == 5 and opponents == 1:
+        return float(_exact_hu_river_equity(h_arr, b_arr, compiled, straights))
+    return float(_mc_hand_equity(h_arr, b_arr, opponents, samples, compiled, straights))
 
 
 def _infer_big_blind(reading: dict, agent: Agent | None) -> tuple[float, bool]:
@@ -672,6 +758,8 @@ def table_from_snapshot(rules: Rules, *, button: int, pot: int, board: str, hero
     hole_cards = parse_cards(hero_hole)
     if len(hole_cards) != rules.hole_cards:
         raise ValueError(f"need {rules.hole_cards} hero hole cards")
+    if len(set(hole_cards) | set(board_cards)) != len(hole_cards) + len(board_cards):
+        raise ValueError("a card is repeated or not in this deck")
     cum_boards = np.cumsum(rules.board_cards).tolist()
     if len(board_cards) not in cum_boards:
         raise ValueError(f"board length {len(board_cards)} does not match rules {rules.board_cards}")
@@ -713,29 +801,36 @@ def table_from_snapshot(rules: Rules, *, button: int, pot: int, board: str, hero
             contesting.append(p)
         s[E.ACTED + p] = 0 if p == to_act else int(code == E.LIVE and bets[p] == cur_bet and cur_bet > 0)
     s[E.NUM_IN] = num_in
+    if s[E.STATUS + to_act] != E.LIVE:
+        s[E.DONE] = 1
+        s[E.TO_ACT] = -1
 
-    prior_pot = max(0, int(s[E.POT]) - sum(bets))
-    share = prior_pot // max(1, len(contesting))
+    prior_pot = max(0, int(s[E.POT]) - sum(max(0, int(b)) for b in bets))
+    share, rem = divmod(prior_pot, max(1, len(contesting)))
+    cont_rank = {p: idx for idx, p in enumerate(contesting)}
     for p in range(n):
-        extra = share if p in contesting else 0
+        extra = (share + (1 if cont_rank[p] < rem else 0)) if p in cont_rank else 0
         s[E.TOTAL + p] = s[E.BET + p] + extra
         s[E.START + p] = s[E.STACK + p] + s[E.TOTAL + p]
 
-    # Put hero cards & board cards in place and keep the remaining deck free of duplicates.
+    # Put hero cards & board cards in engine deck positions and keep the remaining deck free of duplicates.
     deck = s[E.DECK : E.DECK + rules.deck_size]
-    placed = []
+    h = rules.hole_cards
+    targets = []
     for c, val in enumerate(hole_cards):
-        s[E.HOLE + c] = val
-        placed.append(val)
+        s[E.HOLE + to_act * MAX_HOLE + c] = val
+        targets.append((to_act * h + c, val))
     for k, val in enumerate(board_cards):
         s[E.BOARD + k] = val
-        placed.append(val)
-    for idx, val in enumerate(placed):
+        targets.append((n * h + k, val))
+    locked = set()
+    for idx, val in targets:
         hits = np.flatnonzero(deck == val)
-        if not len(hits):
+        if not len(hits) or int(hits[0]) in locked:
             raise ValueError("a card is repeated or not in this deck")
         other = int(hits[0])
         deck[idx], deck[other] = deck[other], deck[idx]
+        locked.add(idx)
     return table
 
 
@@ -762,9 +857,16 @@ def _agent_advice_from_reading(reading: dict, agent: Agent, big_blind: float) ->
     screen_bb = big_blind if big_blind > 0 else float(rules.big_blind)
     to_agent = rules.big_blind / screen_bb
     unit = rules.chip_unit
-    snap_round = lambda x: max(0, round((x or 0.0) * to_agent / unit) * unit)  # noqa: E731
 
-    stacks = [snap_round(s["stack"] if s["stack"] is not None else rules.stacks[i] / to_agent)
+    def snap_round(val: float | None, *, min_pos: bool = False) -> int:
+        raw = val or 0.0
+        scaled = min(MAX_CHIPS, max(0, round(raw * to_agent / unit) * unit))
+        if min_pos and raw > 0:
+            scaled = max(unit, scaled)
+        return int(scaled)
+
+    stacks = [snap_round(s["stack"] if s["stack"] is not None else rules.stacks[i] / to_agent,
+                         min_pos=(s["status"] == "live"))
               for i, s in enumerate(reading["seats"])]
     bets = [snap_round(s["bet"]) for s in reading["seats"]]
     pot = snap_round(reading["pot"]) if reading["pot"] is not None else sum(bets)
@@ -779,7 +881,7 @@ def _agent_advice_from_reading(reading: dict, agent: Agent, big_blind: float) ->
         )
         if table.done or table.seat != 0:
             return {"available": False, "reason": "No legal action for hero in this snapshot."}
-        env = VecPoker(rules, 1, auto_reset=False, threads=1, **agent.env_options)
+        env = single_env(agent)
         out = env.load([table])
         probs = agent.probs(out.obs, out.mask)[0]
         amounts = env.raise_amounts[0]

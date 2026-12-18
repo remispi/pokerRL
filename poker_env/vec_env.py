@@ -219,9 +219,9 @@ def step_tables(S, R, T, rng, stacks, kinds, values, auto, rewards, done,
     return failed
 
 
-@njit(cache=True, error_model="numpy", parallel=True)
+@njit(cache=True, error_model="numpy")
 def decode(amounts, actions, kinds, values):
-    for i in prange(len(actions)):
+    for i in range(len(actions)):
         a = actions[i]
         kinds[i] = min(a, RAISE)
         values[i] = amounts[i, a] if 0 <= a < amounts.shape[1] else 0
@@ -235,17 +235,17 @@ def write_privileged(S, R, seat, out):
     width = R[R_BOARD_AFTER + R[R_STREETS] - 1]
     for i in prange(len(S)):
         s = S[i]
-        out[i] = 0
+        out[i] = False
         if seat[i] < 0:
             continue
         for k in range(1, n):
             p = (seat[i] + k) % n
             if s[STATUS + p] == LIVE or s[STATUS + p] == ALL_IN:
                 for c in range(R[R_HOLE]):
-                    out[i, 52 * (k - 1) + s[HOLE + p * MAX_HOLE + c]] = 1
+                    out[i, 52 * (k - 1) + s[HOLE + p * MAX_HOLE + c]] = True
         for b in range(R[R_BOARDS]):
             for c in range(width):
-                out[i, 52 * (n - 1 + b) + s[base + width * b + c]] = 1
+                out[i, 52 * (n - 1 + b) + s[base + width * b + c]] = True
 
 
 def seed_states(seed, n) -> np.ndarray:
@@ -306,6 +306,7 @@ class VecPoker:
         self._seat = np.zeros(n, dtype=np.int32)
         self._rewards = np.zeros((n, rules.num_players), dtype=np.int32)
         self._done = np.zeros(n, dtype=np.bool_)
+        self._priv_bool = np.zeros((n, 52 * (rules.num_players - 1 + rules.boards)), dtype=np.bool_)
         self._started = False
         self._seed(seed)
 
@@ -413,14 +414,16 @@ class VecPoker:
             write_obs(s, self._R, seat, self.history, bounds, row)
         return out
 
-    def privileged(self) -> np.ndarray:
+    def privileged(self, *, dtype=np.float32) -> np.ndarray:
         """What the acting seats must NOT know: the other live hands and the full boards to come.
 
         Only for training a critic, which judges decisions afterwards and never makes them.
         """
-        n, boards = self.rules.num_players, self.rules.boards
-        out = np.zeros((self.num_tables, 52 * (n - 1 + boards)), dtype=np.float32)
         numba.set_num_threads(self.threads)
+        if np.dtype(dtype) == np.bool_:
+            write_privileged(self._S, self._R, self._seat, self._priv_bool)
+            return self._priv_bool.copy() if self.copy else self._priv_bool
+        out = np.zeros((self.num_tables, self._priv_bool.shape[1]), dtype=dtype)
         write_privileged(self._S, self._R, self._seat, out)
         return out
 

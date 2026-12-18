@@ -2,12 +2,29 @@
 
 from __future__ import annotations
 
+import threading
+
 from poker_env import Table, VecPoker
 from poker_env.cards import cards
 
 from .snapshots import options, state
 
 HERO = 0
+_ENV_CACHE = threading.local()
+
+
+def single_env(agent) -> VecPoker:
+    """Reuse a thread-local 1-table VecPoker matching ``agent``."""
+    cache = getattr(_ENV_CACHE, "envs", None)
+    if cache is None:
+        cache = {}
+        _ENV_CACHE.envs = cache
+    key = (agent.rules.to_json(), agent.raise_sizes, agent.history)
+    env = cache.get(key)
+    if env is None:
+        env = VecPoker(agent.rules, 1, auto_reset=False, threads=1, **agent.env_options)
+        cache[key] = env
+    return env
 
 
 def advise(agent, hole: str, board: str, button: int, stacks: list[int], actions: list[dict]) -> dict:
@@ -45,7 +62,7 @@ def advise(agent, hole: str, board: str, button: int, stacks: list[int], actions
     now["rewards"] = None
     choices = None
     if not now["done"] and not need and now["seat"] == HERO:
-        env = VecPoker(rules, 1, auto_reset=False, threads=1, **agent.env_options)
+        env = single_env(agent)
         out = env.load([table])
         probs, amounts = agent.probs(out.obs, out.mask)[0], env.raise_amounts[0]
         choices = options(table, amounts, probs)

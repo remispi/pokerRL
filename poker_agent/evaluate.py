@@ -24,20 +24,25 @@ def evaluate_detailed(player, opponent, rules: Rules, env_options: dict, deals: 
     total = out.rewards.astype(np.int64)
     while (out.seat >= 0).any():
         mine = out.seat == hero
+        their_mask = (out.seat >= 0) & ~mine
         # Each side only thinks at the tables where it is to act.
-        ours = player.act(env, out._replace(seat=np.where(mine, out.seat, -1)), rng)
-        theirs = opponent.act(env, out._replace(seat=np.where(mine, -1, out.seat)), rng)
+        ours = (player.act(env, out._replace(seat=np.where(mine, out.seat, -1)), rng)
+                if mine.any() else np.ones(len(hero), dtype=np.int64))
+        theirs = (opponent.act(env, out._replace(seat=np.where(mine, -1, out.seat)), rng)
+                  if their_mask.any() else np.ones(len(hero), dtype=np.int64))
         actions = np.where(mine, ours, theirs)
         out = env.step(actions)
         total += out.rewards
     won = total[np.arange(len(hero)), hero] / rules.effective_min_bet
     per_deal = won.reshape(deals, n).mean(1) * 100
-    overall = (float(per_deal.mean()), float(1.96 * per_deal.std(ddof=1) / np.sqrt(deals)))
+    margin = float(1.96 * per_deal.std(ddof=1) / np.sqrt(deals)) if deals > 1 else 0.0
+    overall = (float(per_deal.mean()), margin)
     pos = (hero - buttons) % n
     by_position = []
     for k in range(n):
         vals = won[pos == k] * 100
-        by_position.append((float(vals.mean()), float(1.96 * vals.std(ddof=1) / np.sqrt(deals))))
+        pos_margin = float(1.96 * vals.std(ddof=1) / np.sqrt(deals)) if deals > 1 else 0.0
+        by_position.append((float(vals.mean()), pos_margin))
     return {"overall": overall, "by_position": by_position}
 
 

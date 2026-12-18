@@ -193,3 +193,34 @@ def test_decisions_are_learned_from_once():
         learned += trainer.learn()["decisions"]
     waiting = int(trainer.todo.sum())
     assert learned + waiting == 6 * 16 * 64
+
+
+def test_privileged_bool_matches_float_and_trainer_handles_tiny_batches():
+    env = VecPoker(HU, 16, seed=1, copy=False)
+    env.reset()
+    f32 = env.privileged()
+    b = env.privileged(dtype=np.bool_)
+    assert f32.dtype == np.float32 and b.dtype == np.bool_
+    assert np.array_equal(f32.astype(bool), b)
+
+    trainer = training.Trainer.__new__(training.Trainer)
+    trainer.rules, trainer.c = HU, config(past_tables=0, tables=8, steps=4, carry=2, batch=16)
+    trainer.agent = Agent(HU, width=32, device="cpu")
+    trainer.device = trainer.agent.device
+    trainer.critic = trainer.agent.make_critic()
+    trainer.optimizer = torch.optim.Adam([*trainer.agent.net.parameters(), *trainer.critic.parameters()])
+    trainer.past, trainer.updates, trainer.hands, trainer.elapsed = [], 0, 0, 0.0
+    trainer.rng = np.random.default_rng(0)
+    trainer.env = VecPoker(HU, 8, seed=0, copy=False, **trainer.agent.env_options)
+    trainer._allocate()
+    # Empty index returns {} without error.
+    trainer.todo.zero_()
+    assert trainer.learn() == {}
+    # Single completed decision produces finite metrics (no NaN from unbiased std/var).
+    trainer.collect()
+    trainer.todo.zero_()
+    trainer.done.zero_()
+    trainer.todo[trainer.c.carry, 0] = True
+    trainer.done[trainer.c.carry, 0] = True
+    res = trainer.learn()
+    assert res["decisions"] == 1 and all(np.isfinite(list(res.values())))

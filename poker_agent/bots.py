@@ -6,8 +6,8 @@ import numpy as np
 from numba import njit, prange
 
 from poker_env.engine import ALL_IN, BOARD, BOARD_LEN, HOLE, LIVE, STATUS
-from poker_env.evaluator import high_value
-from poker_env.rules import MAX_HOLE, R_BOARD_AFTER, R_DECK_LOW, R_HOLE, R_PLAYERS, R_STREETS
+from poker_env.evaluator import _bit, _mask, evaluate_masks, high_value
+from poker_env.rules import MAX_HOLE, R_BOARD_AFTER, R_DECK_LOW, R_HOLE, R_HOLE_USED, R_PLAYERS, R_STREETS
 
 
 class RandomBot:
@@ -47,18 +47,25 @@ def equity(S, R, T, seat, seeds, samples, out):
         for p in range(n):
             opponents += p != me and (s[STATUS + p] == LIVE or s[STATUS + p] == ALL_IN)
         known = np.int64(0)
+        fast = R[R_HOLE_USED] == 0
+        hole_mask = np.int64(0)
+        board_mask = np.int64(0)
         hole = s[HOLE + me * MAX_HOLE : HOLE + me * MAX_HOLE + h]
         board = np.zeros(width, np.int64)
         other = np.zeros(h, np.int64)
         shown = s[BOARD_LEN]
         for c in hole:
-            known |= 1 << c
+            known |= np.int64(1) << c
+            hole_mask |= _bit(c)
         for k in range(shown):
             board[k] = s[BOARD + k]
-            known |= 1 << board[k]
+            known |= np.int64(1) << board[k]
+            board_mask |= _bit(board[k])
         total = 0.0
         for _ in range(samples):
             used = known
+            bmask = board_mask
+            omask = np.int64(0)
             mine = 0
             best = -1
             ties = 0
@@ -70,18 +77,33 @@ def equity(S, R, T, seat, seeds, samples, out):
                     c = R[R_DECK_LOW] + np.int64(x >> np.uint64(33)) % (52 - R[R_DECK_LOW])
                     if not used >> c & 1:
                         break
-                used |= 1 << c
+                used |= np.int64(1) << c
                 if k < 0:
-                    board[width + k] = c
+                    if fast:
+                        bmask |= _bit(c)
+                    else:
+                        board[width + k] = c
                     continue
-                other[k % h] = c
+                if fast:
+                    omask |= _bit(c)
+                else:
+                    other[k % h] = c
                 if k % h == h - 1:
-                    v = high_value(other, board, R, T)
+                    if fast:
+                        m = bmask | omask
+                        v = evaluate_masks(_mask(m, 0), _mask(m, 1), _mask(m, 2), _mask(m, 3), R, T)
+                        omask = np.int64(0)
+                    else:
+                        v = high_value(other, board, R, T)
                     if v > best:
                         best, ties = v, 1
                     elif v == best:
                         ties += 1
-            mine = high_value(hole, board, R, T)
+            if fast:
+                m = bmask | hole_mask
+                mine = evaluate_masks(_mask(m, 0), _mask(m, 1), _mask(m, 2), _mask(m, 3), R, T)
+            else:
+                mine = high_value(hole, board, R, T)
             if mine > best:
                 total += 1
             elif mine == best:

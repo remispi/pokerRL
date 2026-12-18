@@ -1061,13 +1061,18 @@ function exploitForm() {
   h("label", {}, "Name ", name), h("button.primary", { type: "submit" }, "Train exploiter"));
 }
 
-async function updateExploits(target) {
+async function updateExploits(target, force = true) {
   if (!target) return;
   const list = await api("exploits");
-  if (!list.length) { target.replaceChildren(); return; }
+  if (!list.length) { delete target.dataset.sig; target.replaceChildren(); return; }
   if (!list.some((e) => e.name === app.exploit)) app.exploit = list[0].name;
   const fmt = (x) => x ? `${signed(x[0], 1)} ± ${number(x[1])}` : "–";
   const detail = app.exploit ? await api(path("exploits", app.exploit)) : null;
+  const sig = JSON.stringify([
+    list.map((e) => [e.name, e.running, e.stopping, e.summary?.hands, e.summary?.status]),
+    detail?.name, detail?.running, detail?.failed, detail?.report?.hands, detail?.metrics?.length,
+  ]);
+  if (!force && target.dataset.sig === sig) return;
   const nodes = [
     h(".panel", {}, h("h2", {}, "Exploit runs"), h(".scroll", {}, h("table.data", {},
       h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Target"), h("th", {}, "Status"),
@@ -1145,6 +1150,7 @@ async function updateExploits(target) {
       nodes.push(h(".panel", {}, h("h2", {}, "Exploiter opening strategy"), openingChart(r.opening)));
     }
   }
+  target.dataset.sig = sig;
   target.replaceChildren(...nodes);
 }
 
@@ -1227,7 +1233,7 @@ async function refresh(redraw) {
   if (redraw) show(app.tab);
   else {
     if ($("#status")) updateTraining($("#status"));
-    if ($("#exploits")) updateExploits($("#exploits")).catch(() => {});
+    if ($("#exploits")) updateExploits($("#exploits"), false).catch(() => {});
   }
 }
 

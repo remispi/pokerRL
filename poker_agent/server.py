@@ -204,7 +204,8 @@ def read_metrics(folder: Path, limit: int = 400) -> list[dict]:
         except ValueError:  # a line still being written
             pass
     every = max(1, len(lines) // limit)
-    return [x for i, x in enumerate(lines) if "results" in x or i % every == 0 or i == len(lines) - 1]
+    return [x for i, x in enumerate(lines)
+            if "results" in x or "sampled" in x or i % every == 0 or i == len(lines) - 1]
 
 
 class App:
@@ -235,11 +236,15 @@ class App:
         out = []
         for path in sorted((folder / "milestones").glob("*.json")):
             key = (str(path), path.stat().st_mtime_ns)
-            if key not in self.summaries:
+            with self.lock:
+                summary = self.summaries.get(key)
+            if summary is None:
                 data = read_json(path)
-                self.summaries[key] = {"id": path.stem, **{
+                summary = {"id": path.stem, **{
                     k: data[k] for k in ("title", "hands", "seconds", "results")}}
-            out.append(self.summaries[key])
+                with self.lock:
+                    self.summaries[key] = summary
+            out.append(summary)
         return out
 
     def run(self, name: str) -> dict:
@@ -279,10 +284,21 @@ class App:
         self.milestone(name, number)  # checks the names
         path = run_folder(name) / "milestones" / f"{number}.pt"
         key = (str(path), path.stat().st_mtime_ns)
-        if key not in self.advisers:
-            self.advisers.clear()
-            self.advisers[key] = Agent.load(path, self.device)
-        return self.advisers[key]
+        with self.lock:
+            agent = self.advisers.pop(key, None)
+            if agent is not None:
+                self.advisers[key] = agent
+                return agent
+        loaded = Agent.load(path, self.device)
+        with self.lock:
+            agent = self.advisers.pop(key, None)
+            if agent is None:
+                while len(self.advisers) >= 4:
+                    self.advisers.pop(next(iter(self.advisers)))
+                self.advisers[key] = loaded
+                return loaded
+            self.advisers[key] = agent
+            return agent
 
     def advice(self, body: dict) -> dict:
         name, number = str(body.get("run")), str(body.get("milestone"))
@@ -445,9 +461,10 @@ class App:
         return test.hand(hand)
 
     def game(self, key: str) -> Game:
-        if key not in self.games:
-            raise Problem("this game has ended: start a new one", 404)
-        return self.games[key]
+        with self.lock:
+            if key not in self.games:
+                raise Problem("this game has ended: start a new one", 404)
+            return self.games[key]
 
     def start_training(self, body: dict) -> dict:
         name = str(body.get("name", "")).strip()

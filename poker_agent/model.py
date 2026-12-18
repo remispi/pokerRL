@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 
 import numpy as np
@@ -42,8 +43,15 @@ class Net(nn.Module):
         return self.out(x)
 
 
+def autocast_context(device: torch.device):
+    """Use bfloat16 autocast on CUDA when supported; forward ops run fast while losses stay float32."""
+    if device.type == "cuda" and torch.cuda.is_bf16_supported():
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
 def masked_log_probs(logits, mask):
-    return torch.log_softmax(logits.masked_fill(~mask, -1e9), 1)
+    return torch.log_softmax(logits.float().masked_fill(~mask, -1e9), 1)
 
 
 class Agent:
@@ -54,6 +62,8 @@ class Agent:
         self.rules, self.raise_sizes = rules, tuple(sorted(raise_sizes))
         self.history, self.width = history, width
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        if self.device.type == "cuda":
+            torch.set_float32_matmul_precision("high")
         self.obs_size = obs_layout(rules, history)["history"].stop
         self.num_actions = len(self.raise_sizes) + 3
         self.net = Net(self.obs_size, 1 + rules.boards, 0, self.num_actions, width).to(self.device)
@@ -72,7 +82,9 @@ class Agent:
     def probs(self, obs: np.ndarray, mask: np.ndarray) -> np.ndarray:
         obs = torch.as_tensor(obs, device=self.device)
         mask = torch.as_tensor(mask, device=self.device)
-        return masked_log_probs(self.net(obs), mask).exp().cpu().numpy()
+        with autocast_context(self.device):
+            logits = self.net(obs)
+        return masked_log_probs(logits, mask).exp().cpu().numpy()
 
     @torch.no_grad()
     def act(self, env, out, rng) -> np.ndarray:
@@ -83,7 +95,9 @@ class Agent:
             rows = waiting[start : start + 16384]
             mask = out.mask[rows]
             obs = torch.as_tensor(out.obs[rows], device=self.device)
-            logp = masked_log_probs(self.net(obs), torch.as_tensor(mask, device=self.device))
+            with autocast_context(self.device):
+                logits = self.net(obs)
+            logp = masked_log_probs(logits, torch.as_tensor(mask, device=self.device))
             noise = torch.as_tensor(rng.gumbel(size=mask.shape).astype(np.float32), device=self.device)
             actions[rows] = (logp + noise).argmax(1).cpu().numpy()
         return actions

@@ -27,7 +27,7 @@ from poker_env import Rules, VecPoker
 
 from .bots import BOTS, TITLES
 from .evaluate import evaluate
-from .model import Agent, masked_log_probs
+from .model import Agent, autocast_context, masked_log_probs
 from .snapshots import opening_chart, record_hands
 
 RUNS = Path("runs")
@@ -175,17 +175,31 @@ class Trainer:
             obs = torch.from_numpy(self.out.obs).to(d)
             mask = torch.from_numpy(self.out.mask).to(d)
             seat = torch.from_numpy(self.out.seat).to(d).long()
-            logp = masked_log_probs(self.agent.net(obs), mask)
-            action = torch.multinomial(logp.exp(), 1).squeeze(1)
-            todo = torch.ones(c.tables, dtype=torch.bool, device=d)
             if self.past and k:
-                rival = masked_log_probs(self.rival.net(obs[:k]), mask[:k])
+                todo = torch.ones(c.tables, dtype=torch.bool, device=d)
                 todo[:k] = seat[:k] == self.learner
-                action[:k] = torch.where(todo[:k], action[:k],
-                                         torch.multinomial(rival.exp(), 1).squeeze(1))
+                action = torch.ones(c.tables, dtype=torch.long, device=d)
+                logp = torch.zeros(c.tables, device=d)
+                if todo.any():
+                    with autocast_context(d):
+                        lp = masked_log_probs(self.agent.net(obs[todo]), mask[todo])
+                    act = torch.multinomial(lp.exp(), 1).squeeze(1)
+                    action[todo] = act
+                    logp[todo] = lp.gather(1, act[:, None]).squeeze(1)
+                rival_rows = ~todo
+                if rival_rows.any():
+                    with autocast_context(d):
+                        rp = masked_log_probs(self.rival.net(obs[rival_rows]), mask[rival_rows])
+                    action[rival_rows] = torch.multinomial(rp.exp(), 1).squeeze(1)
+            else:
+                todo = torch.ones(c.tables, dtype=torch.bool, device=d)
+                with autocast_context(d):
+                    lp = masked_log_probs(self.agent.net(obs), mask)
+                action = torch.multinomial(lp.exp(), 1).squeeze(1)
+                logp = lp.gather(1, action[:, None]).squeeze(1)
             self.obs[t], self.mask[t], self.seat[t], self.action[t] = obs, mask, seat, action
-            self.hidden[t] = torch.from_numpy(self.env.privileged()).to(d)
-            self.logp[t] = logp.gather(1, action[:, None]).squeeze(1)
+            self.hidden[t] = torch.from_numpy(self.env.privileged(dtype=np.bool_)).to(d)
+            self.logp[t] = logp
             self.todo[t] = todo
             self.out = self.env.step(action.cpu().numpy())
             self.reward[t] = torch.from_numpy(self.out.rewards).to(d) * self.reward_scale
@@ -207,16 +221,30 @@ class Trainer:
         c = self.c
         shape = self.done.shape
         obs, hidden = self.obs.flatten(0, 1), self.hidden.flatten(0, 1)
-        with torch.no_grad():
-            values = torch.cat([self.critic(o, h.float()).squeeze(1)
-                                for o, h in zip(obs.split(65536), hidden.split(65536))]).view(shape)
+        need = torch.ones(shape, dtype=torch.bool, device=self.device)
+        k = self.num_past
+        if self.past and k and not (self.todo[:, :k] & (self.seat[:, :k] != self.learner[None, :])).any():
+            need[:, :k] = self.seat[:, :k] == self.learner[None, :]
+        need_idx = need.flatten().nonzero().squeeze(1)
+        values = torch.zeros(obs.shape[0], device=self.device)
+        with torch.no_grad(), autocast_context(self.device):
+            if len(need_idx):
+                values[need_idx] = torch.cat([
+                    self.critic(o, h.float()).float().squeeze(1)
+                    for o, h in zip(obs[need_idx].split(65536), hidden[need_idx].split(65536))
+                ])
+        values = values.view(shape)
         adv, complete = advantages(values, self.reward, self.done, self.seat, c.gae)
         index = (complete & self.todo).flatten().nonzero().squeeze(1)
         self.todo &= ~complete
+        if not len(index):
+            self.updates += 1
+            return {}
         target, adv, old = (values + adv).flatten(), adv.flatten(), self.logp.flatten()
         mask, action = self.mask.flatten(0, 1), self.action.flatten()
-        mean, std = adv[index].mean(), adv[index].std() + 1e-6
-        explained = 1 - (target[index] - values.flatten()[index]).var() / (target[index].var() + 1e-9)
+        mean, std = adv[index].mean(), adv[index].std(unbiased=False) + 1e-6
+        explained = 1 - (target[index] - values.flatten()[index]).var(unbiased=False) / (
+            target[index].var(unbiased=False) + 1e-9)
 
         bonus = c.entropy * (c.entropy_end / c.entropy) ** self.progress
         for group in self.optimizer.param_groups:
@@ -224,13 +252,15 @@ class Trainer:
         stats, stop = [], False
         for _ in range(c.epochs):
             for b in index[torch.randperm(len(index), device=self.device)].split(c.batch):
-                logps = masked_log_probs(self.agent.net(obs[b]), mask[b])
+                with autocast_context(self.device):
+                    logits = self.agent.net(obs[b])
+                    value = self.critic(obs[b], hidden[b].float()).squeeze(1)
+                logps = masked_log_probs(logits, mask[b])
                 logp = logps.gather(1, action[b, None]).squeeze(1)
                 entropy = -(logps.exp() * logps.masked_fill(~mask[b], 0)).sum(1).mean()
                 ratio, a = (logp - old[b]).exp(), (adv[b] - mean) / std
                 policy_loss = -torch.min(ratio * a, ratio.clamp(1 - c.clip, 1 + c.clip) * a).mean()
-                value = self.critic(obs[b], hidden[b].float()).squeeze(1)
-                value_loss = huber_loss(value, target[b])
+                value_loss = huber_loss(value.float(), target[b])
                 with torch.no_grad():
                     kl = (ratio - 1 - (logp - old[b])).mean()
                 if kl > c.max_kl:
@@ -346,7 +376,7 @@ class Trainer:
                 checked = time.perf_counter()
             evaluated = self.check_milestones(results)
             if self.updates % c.report_every == 0 or evaluated:
-                speed = (self.hands - since) / (now - report)
+                speed = (self.hands - since) / max(1e-6, now - report)
                 report, since = now, self.hands
                 self.log(**{k: round(v, 5) for k, v in stats.items()}, hands_per_second=round(speed),
                          **({"results": evaluated} if evaluated else {}))

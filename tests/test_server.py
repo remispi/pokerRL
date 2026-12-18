@@ -95,11 +95,18 @@ def test_playing_hides_the_agents_cards(call, run):
 
 def test_bad_moves_are_refused(call):
     reply = call("/api/games", {"run": "duel", "milestone": "000"})[1]
-    act = f"/api/games/{reply['game']}/act"
+    key = reply["game"]
+    for _ in range(20):
+        if not reply["now"]["done"]:
+            break
+        status, reply = call(f"/api/games/{key}/deal", {})
+        assert status == 200
+    assert not reply["now"]["done"]
+    act = f"/api/games/{key}/act"
     for move in ({"kind": "raise", "amount": 1}, {"kind": "raise", "amount": 10**12},
                  {"kind": "raise", "amount": "50"}, {"kind": "shove"}, {}):
         assert call(act, move)[0] == 400
-    assert call(f"/api/games/{reply['game']}/deal", {})[0] == 400
+    assert call(f"/api/games/{key}/deal", {})[0] == 400
     assert call("/api/games/nope/act", {"kind": "call"})[0] == 404
 
 
