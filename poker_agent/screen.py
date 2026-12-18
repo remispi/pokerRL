@@ -103,17 +103,38 @@ READING_SCHEMA = {
 }
 
 READING_PROMPT = """You are reading a screenshot of a poker table (from any site, stream, replay, or the pokerRL UI).
-Extract the exact visible table state as JSON matching the schema, and summarize the situation.
+Return ONLY a single JSON object with these exact keys:
+{
+  "is_poker_table": true,
+  "source_hint": "short label e.g. online poker table or pokerRL UI",
+  "num_players": 2,
+  "hero_seat": 0,
+  "button_seat": 0,
+  "to_act_seat": 0,
+  "street": "preflop|flop|turn|river|showdown|unknown",
+  "hero_cards": ["As", "Kd"],
+  "board_cards": ["Ks", "7s", "2d"],
+  "pot": 60,
+  "small_blind": 5,
+  "big_blind": 10,
+  "ante": 0,
+  "seats": [
+    {"seat": 0, "name": "Hero", "stack": 970, "bet": 0, "status": "live|folded|all-in|out", "cards": [], "last_action": ""}
+  ],
+  "situation_summary": "1-2 concise factual sentences describing street, positions, stacks/bets, and decision faced.",
+  "confidence": "high|medium|low",
+  "warnings": []
+}
 
 Rules:
 - If the image is NOT a poker table, set "is_poker_table": false and explain briefly in "situation_summary".
 - Use 2-character card codes: rank in [2,3,4,5,6,7,8,9,T,J,Q,K,A] and lowercase suit in [c,d,h,s] (example: "As", "Kd", "Th", "7c"). Convert "10" to "T".
-- Number seats clockwise starting at 0 from the bottom/hero seat (or if ambiguous, clockwise from the top/bottom and set "hero_seat" to the player whose hole cards are face up and acting/viewed).
+- Number seats clockwise starting at 0 from the bottom/hero seat (or set "hero_seat" to the player whose hole cards are face up).
 - "button_seat" is the 0-based seat index wearing the dealer button (D). Null if not visible.
 - "to_act_seat" is the 0-based seat index whose turn it currently is (highlighted border, timer, or action buttons visible for hero). Null if hand is over or unclear.
-- For each seat: "stack" is chips behind (remaining stack, not including current bet in front), "bet" is chips currently put in front on this street (0 if none), "status" is "live", "folded", "all-in", or "out". Put face-up opponent cards in "cards" only if shown, otherwise [].
-- Never invent cards or numbers that are hidden or unreadable; use null or [] and add a note in "warnings".
-- In "situation_summary", concisely describe the poker situation: street, positions, effective stacks, pot/bets, hand strength/draws, and what decision hero or the acting player faces."""
+- For each seat: "stack" is chips behind, "bet" is chips currently in front on this street (0 if none), "status" is "live", "folded", "all-in", or "out". Put face-up opponent cards in "cards" only if shown, otherwise [].
+- Only include seats that are visibly present at the table (for a 2-player heads-up table, set "num_players": 2 and output 2 seats).
+- Never invent cards or numbers that are hidden or unreadable; use null or [] and add a note in "warnings"."""
 
 
 # ---- local Ollama client ----
@@ -459,7 +480,7 @@ def normalize_reading(raw: dict) -> dict:
 
 
 def read_poker_image(image_bytes: bytes, *, model: str | None = None, host: str | None = None,
-                     timeout: float = 90.0) -> dict:
+                     timeout: float = 180.0) -> dict:
     """Send a PNG/JPEG screenshot to the local Ollama VLM and return a normalized reading."""
     png, meta = prepare_image(image_bytes)
     base = ollama_url(host)
@@ -476,8 +497,9 @@ def read_poker_image(image_bytes: bytes, *, model: str | None = None, host: str 
     payload = {
         "model": chosen,
         "stream": False,
-        "format": READING_SCHEMA,
-        "options": {"temperature": 0},
+        "keep_alive": "10m",
+        "format": "json",
+        "options": {"temperature": 0, "num_predict": 1200},
         "messages": [
             {"role": "system", "content": "You accurately extract poker table state from images as JSON."},
             {"role": "user", "content": READING_PROMPT,
@@ -884,16 +906,28 @@ def comprehend_situation(reading: dict, agent: Agent | None = None,
     bullets = []
     if reading["situation_summary"]:
         bullets.append(reading["situation_summary"])
-    if eq is not None:
-        bullets.append(f"Estimated raw equity vs {len(live_opponents)} random hand(s): {round(eq * 100, 1)}%.")
+    if reading["hero_cards"] and cards_info["made_hand"]:
+        tex = f" on a {', '.join(cards_info['board_texture'])} board" if cards_info["board_texture"] else ""
+        draw_txt = f" with {', '.join(cards_info['draws'])}" if cards_info["draws"] else ""
+        bullets.append(f"Hero holds {''.join(reading['hero_cards'])} ({cards_info['made_hand']}{draw_txt}){tex}.")
     if to_call > 0:
         need = round(pot_odds * 100, 1)
         bb_note = f" ({to_call / bb:.1f} BB)" if bb > 0 else ""
-        bullets.append(f"Facing {to_call:g}{bb_note} to call into {pot:g}; pot odds require {need}% equity.")
+        eq_note = ""
+        if eq is not None:
+            eq_pct = round(eq * 100, 1)
+            cmp = "above" if eq_pct >= need else "below"
+            eq_note = f" Raw equity vs {len(live_opponents)} random hand(s) is {eq_pct}% ({cmp} pot odds)."
+        bullets.append(f"Facing {to_call:g}{bb_note} to call into {pot:g}; pot odds require {need}% equity.{eq_note}")
     elif hero["status"] == "live" and reading["to_act_seat"] in (None, 0):
-        bullets.append(f"Action can check for free into a pot of {pot:g}" + (f" ({pot / bb:.1f} BB)." if bb > 0 else "."))
+        pot_note = f" ({pot / bb:.1f} BB)" if bb > 0 else ""
+        eq_note = f" Raw equity vs {len(live_opponents)} random hand(s) is {round(eq * 100, 1)}%." if eq is not None else ""
+        bullets.append(f"Action can check for free into a pot of {pot:g}{pot_note}.{eq_note}")
+    elif eq is not None:
+        bullets.append(f"Estimated raw equity vs {len(live_opponents)} random hand(s): {round(eq * 100, 1)}%.")
     if spr is not None:
-        bullets.append(f"Stack-to-pot ratio (SPR) is {spr:.1f}.")
+        depth = "low SPR — close to pot-committed" if spr < 3 else "medium SPR" if spr < 8 else "deep SPR"
+        bullets.append(f"Stack-to-pot ratio (SPR) is {spr:.1f} ({depth}).")
 
     advice = _agent_advice_from_reading(reading, agent, bb) if agent is not None else {
         "available": False, "reason": "No trained agent selected."}
@@ -924,7 +958,7 @@ def comprehend_situation(reading: dict, agent: Agent | None = None,
 
 def analyze_image(image_bytes: bytes, *, model: str | None = None, host: str | None = None,
                   agent: Agent | None = None, big_blind: float | None = None,
-                  timeout: float = 90.0) -> dict:
+                  timeout: float = 180.0) -> dict:
     """End-to-end image read + situation comprehension + optional agent advice."""
     reading = read_poker_image(image_bytes, model=model, host=host, timeout=timeout)
     comprehension = comprehend_situation(reading, agent=agent, big_blind_override=big_blind)

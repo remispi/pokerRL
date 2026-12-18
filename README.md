@@ -9,6 +9,10 @@ pip install torch --index-url https://download.pytorch.org/whl/cu128    # NVIDIA
 python -m poker_agent.server                                            # http://127.0.0.1:8000
 ```
 
+On Windows, you can also double-click `start.bat` (or run it from a terminal) to start local
+Ollama if installed, open `http://127.0.0.1:8000`, and launch the web UI using `C:\venvs\pokerRL`
+when present. For architecture and implementation details, see `HANDOVER.md`.
+
 Without an NVIDIA GPU, use `pip install torch`; training works but is much slower.
 `python -m pytest` runs the tests and `python benchmark.py` measures the environment.
 

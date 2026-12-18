@@ -567,8 +567,14 @@ function viewScreen() {
 
   function renderResult(res) {
     if (!res) {
-      output.replaceChildren(h("p.muted", {},
-        "Capture a monitor or window, or paste/upload a poker screenshot to read the table and analyze the spot."));
+      output.replaceChildren(
+        h("h2", {}, "How screen reading works"),
+        h("p.muted", {},
+          "1. Capture a monitor or window (Alt+S), upload a file, or paste a screenshot (Ctrl+V)."),
+        h("p.muted", {},
+          "2. A local Ollama vision model reads the cards, seats, stacks, bets, pot, dealer button, and acting player without leaving your computer."),
+        h("p.muted", {},
+          "3. pokerRL computes exact hand strength, draws, raw equity, pot odds, SPR, and optional agent advice from the snapshot. For studying hands away from the table."));
       side.replaceChildren(hotkeyPanel());
       return;
     }

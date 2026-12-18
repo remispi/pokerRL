@@ -122,6 +122,8 @@ def test_hand_board_and_situation_comprehension():
     assert comp["metrics"]["pot_odds"] == pytest.approx(30 / 90, abs=1e-3)
     assert comp["metrics"]["spr"] == pytest.approx(970 / 60, abs=0.05)
     assert 0.2 <= comp["metrics"]["equity"] <= 0.7
+    assert "pot odds" in comp["summary"]
+    assert "SPR" in comp["summary"]
     assert comp["agent_advice"]["available"]
     assert sum(o["prob"] for o in comp["agent_advice"]["options"]) == pytest.approx(1.0, abs=1e-3)
 
