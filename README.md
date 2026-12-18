@@ -46,6 +46,18 @@ Every deal is played from each seat, which cancels most of the card luck. The eq
 one that plays sensibly. Beating bots does not mean the agent is hard to exploit: a strong player
 may still find holes that these numbers do not show.
 
+**Exploitability.** To measure how exploitable a saved checkpoint really is, freeze it and train an
+exploiter strictly against it (`exploits/` is not committed):
+
+```
+python -m poker_agent.exploit --run heads-up --minutes 5
+python -m poker_agent.exploit --name heads-up-008 --minutes 10 --resume
+```
+
+You can also launch, stop, and inspect exploit runs from the **Training** tab (*Measure
+exploitability*), viewing sampled and greedy bb/100 overall, per-position breakdowns, opening
+charts, and recorded hands against the frozen target.
+
 **The UI** has six tabs. *Play* deals you in against any milestone and can review a finished hand
 with the agent's cards and probabilities. *Advice*, *Screen* and *People* are described below. *Replays* steps through milestone recordings. *Training*
 shows progress. It only accepts connections from your own computer.

@@ -25,7 +25,7 @@ import numpy as np
 
 from poker_env import CALL, FOLD, RAISE, Table, VecPoker
 
-from . import humans, screen, train
+from . import exploit, humans, screen, train
 from .advice import advise
 from .model import Agent
 from .snapshots import options, state
@@ -184,6 +184,13 @@ def run_folder(name: str) -> Path:
     return folder
 
 
+def exploit_folder(name: str) -> Path:
+    folder = exploit.EXPLOITS / name
+    if not exploit.valid_name(name) or not (folder / "config.json").exists():
+        raise Problem("no such exploit run", 404)
+    return folder
+
+
 def read_json(path: Path):
     return json.loads(path.read_text("utf-8"))
 
@@ -205,6 +212,7 @@ class App:
         self.device = device
         self.games: dict[str, Game] = {}
         self.trainers: dict[str, subprocess.Popen] = {}
+        self.exploiters: dict[str, subprocess.Popen] = {}
         self.summaries: dict[tuple, dict] = {}
         self.tests: dict[str, humans.HumanTest] = {}
         self.advisers: dict[tuple, Agent] = {}
@@ -456,6 +464,8 @@ class App:
         with self.lock:
             if any(run["running"] for run in self.runs()):
                 raise Problem("another run is still training: stop it first")
+            if any(e["running"] for e in self.exploits()):
+                raise Problem("an exploiter is still running: stop it first")
             folder = train.RUNS / name
             command = [sys.executable, "-m", "poker_agent.train", "--name", name, "--hands", str(10**12)]
             if resume:
@@ -494,6 +504,104 @@ class App:
         (folder / train.STOP).touch()
         return {"name": folder.name}
 
+    # ---- exploitability ----
+
+    def exploit_running(self, folder: Path) -> bool:
+        process = self.exploiters.get(folder.name)
+        if process is not None:
+            return process.poll() is None
+        return exploit.is_running(folder)
+
+    def exploits(self) -> list[dict]:
+        folders = [f for f in exploit.EXPLOITS.glob("*") if (f / "config.json").exists()]
+        folders.sort(key=lambda f: (f / "config.json").stat().st_mtime, reverse=True)
+        out = []
+        for f in folders:
+            rep_path = f / "report.json"
+            summary = None
+            if rep_path.exists():
+                try:
+                    rep = read_json(rep_path)
+                    summary = {k: rep.get(k) for k in ("status", "hands", "seconds", "sampled", "greedy")}
+                except ValueError:
+                    pass
+            out.append({
+                "name": f.name,
+                "running": self.exploit_running(f),
+                "stopping": (f / train.STOP).exists(),
+                "config": read_json(f / "config.json"),
+                "summary": summary,
+            })
+        return out
+
+    def exploit_detail(self, name: str) -> dict:
+        folder = exploit_folder(name)
+        process = self.exploiters.get(name)
+        failed = None
+        if process is not None and process.poll():
+            log_path = folder / "log.txt"
+            lines = log_path.read_text("utf-8", errors="replace").strip().splitlines() if log_path.exists() else []
+            failed = lines[-1] if lines else "no message"
+        rep_path = folder / "report.json"
+        report = read_json(rep_path) if rep_path.exists() else None
+        return {
+            "name": name,
+            "running": self.exploit_running(folder),
+            "stopping": (folder / train.STOP).exists(),
+            "failed": failed,
+            "config": read_json(folder / "config.json"),
+            "metrics": read_metrics(folder),
+            "report": report,
+        }
+
+    def start_exploit(self, body: dict) -> dict:
+        try:
+            minutes = float(body.get("minutes"))
+        except (TypeError, ValueError):
+            raise Problem("minutes must be a number") from None
+        if not 0 < minutes <= 10_000:
+            raise Problem("use a positive number of minutes up to 10,000")
+        resume = bool(body.get("resume"))
+        with self.lock:
+            if any(run["running"] for run in self.runs()):
+                raise Problem("another run is still training: stop it first")
+            if any(e["running"] for e in self.exploits()):
+                raise Problem("an exploiter is still running: stop it first")
+            if resume:
+                name = str(body.get("name", "")).strip()
+                folder = exploit_folder(name)
+                metrics = read_metrics(folder)
+                done = metrics[-1]["seconds"] / 60 if metrics else 0
+                command = [sys.executable, "-m", "poker_agent.exploit", "--name", name,
+                           "--hands", str(10**12), "--resume", "--minutes", str(round(done + minutes, 2))]
+            else:
+                run, number = str(body.get("run") or "").strip(), str(body.get("milestone") or "").strip()
+                if not run or not number:
+                    raise Problem("choose a run and milestone to exploit")
+                self.milestone(run, number)  # validates run & milestone
+                name = str(body.get("name") or f"{run}-{number}").strip()
+                if not exploit.valid_name(name):
+                    raise Problem("give the exploit run a name made of letters, digits, spaces, dashes or dots")
+                folder = exploit.EXPLOITS / name
+                if (folder / "config.json").exists():
+                    raise Problem("an exploit run with this name already exists")
+                command = [sys.executable, "-m", "poker_agent.exploit", "--name", name,
+                           "--run", run, "--milestone", number, "--hands", str(10**12),
+                           "--minutes", str(minutes)]
+            folder.mkdir(parents=True, exist_ok=True)
+            with open(folder / "log.txt", "a", encoding="utf-8") as log:
+                self.exploiters[name] = subprocess.Popen(
+                    command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        return {"name": name}
+
+    def stop_exploit(self, body: dict) -> dict:
+        folder = exploit_folder(str(body.get("name", "")))
+        if not self.exploit_running(folder):
+            raise Problem("this exploit run is not running")
+        (folder / train.STOP).touch()
+        return {"name": folder.name}
+
     def get(self, parts):
         match parts:
             case ["runs"]:
@@ -518,6 +626,10 @@ class App:
                 return self.screen_status()
             case ["screen", "latest"]:
                 return {"result": self.latest_screen}
+            case ["exploits"]:
+                return self.exploits()
+            case ["exploits", name]:
+                return self.exploit_detail(name)
         raise Problem("not found", 404)
 
     def post(self, parts, body):
@@ -546,6 +658,10 @@ class App:
                 return self.start_training(body)
             case ["train", "stop"]:
                 return self.stop_training(body)
+            case ["exploits"]:
+                return self.start_exploit(body)
+            case ["exploits", "stop"]:
+                return self.stop_exploit(body)
         raise Problem("not found", 404)
 
 

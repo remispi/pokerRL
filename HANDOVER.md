@@ -39,7 +39,8 @@ pokerRL/
 │   ├── model.py               # Suit-equivariant Net & Agent wrapper (save/load, probs, act)
 │   ├── train.py               # PPO self-play Trainer, GAE advantages, past-version pool, milestones
 │   ├── bots.py                # RandomBot, CallBot, ShoveBot, Numba equity(), EquityBot
-│   ├── evaluate.py            # Duplicate-deal evaluation in bb/100 with 95% confidence margins
+│   ├── evaluate.py            # Duplicate-deal evaluation (overall & per-position bb/100 ± 95% CI)
+│   ├── exploit.py             # Exploiter (best-response PPO vs frozen target) & Greedy wrapper
 │   ├── snapshots.py           # Fixed-seed showcase hand recording & 169-hand opening_chart()
 │   ├── advice.py              # Reconstruct a hand from hero's POV & return agent action probs
 │   ├── luck.py                # AIVAT-style equity-jump luck removal (Luck)
@@ -55,6 +56,7 @@ pokerRL/
 │   ├── test_against_pokerkit.py
 │   ├── test_agent.py
 │   ├── test_evaluator.py
+│   ├── test_exploit.py
 │   ├── test_humans.py
 │   ├── test_rules.py
 │   ├── test_screen.py
@@ -62,6 +64,7 @@ pokerRL/
 │   └── test_vec_env.py
 │
 ├── runs/                      # Git-ignored training artifacts (e.g. runs/heads-up/)
+├── exploits/                  # Git-ignored exploiter runs & reports (e.g. exploits/heads-up-008/)
 └── human_tests/               # Git-ignored human test logs & frozen agents
 ```
 
@@ -86,8 +89,11 @@ pokerRL/
   - `advantages()` computes per-player interleaved GAE traces (`gamma=1`, `gae=0.95`) over complete hands only.
   - PPO clipping (`clip=0.2`), early KL stopping (`max_kl=0.03`), decaying entropy bonus (`0.03 -> 0.003`), Huber critic loss, and `lr` decay (`3e-4` down by 70%).
 - **Evaluation & Milestones (`evaluate.py`, `bots.py`, `snapshots.py`)**:
-  - `evaluate()` plays duplicate deals across all seats against `RandomBot`, `CallBot`, `ShoveBot`, and `EquityBot` (which estimates equity via Numba Monte Carlo in `bots.equity`).
+  - `evaluate()` and `evaluate_detailed()` play duplicate deals across all seats against opponents, returning overall and per-position bb/100 with 95% confidence margins.
   - Milestones save at `0`, `10K`, `30K`, `100K`, `300K`, ..., when a bot is first beaten (confirmed on `65,536` fresh hands), and on stop/finish. Each milestone stores `<id>.pt` and `<id>.json` (`opening_chart` + 16 recorded hands on fixed `SHOWCASE_SEED`).
+- **Exploiter (`exploit.py`)**:
+  - `Exploiter` freezes a target checkpoint (`target.pt`), trains a fresh PPO agent strictly against it across all 4,096 tables (`agent.net` only on learner seats, frozen `target.net` on opponent seats), and writes `latest.pt`, `best.pt`, `metrics.jsonl`, and `report.json` under `exploits/<name>/`.
+  - Evaluates both sampled (`Agent`) and deterministic (`Greedy`) policies overall and by position (`BTN/SB`, `BB`, etc.), saving an `opening_chart()` and 8 recorded hands against the target. CLI: `python -m poker_agent.exploit --run heads-up --minutes 5`.
 
 ### 3.3 Human Testing, Luck Adjustment & Manual Advice (`humans.py`, `luck.py`, `advice.py`)
 
@@ -117,8 +123,8 @@ Designed to work completely offline using a local Ollama vision-language model (
 ### 3.5 Local Web Server & UI (`server.py`, `web/`)
 
 - `Handler._check_origin()` enforces `127.0.0.1` / `localhost` `Host` and `Origin` headers.
-- Endpoints cover `/api/runs/*`, `/api/games/*`, `/api/advice`, `/api/tests/*`, `/api/train/*`, and `/api/screen/{status,latest,analyze}`.
-- `app.js` renders 6 tabs (**Play**, **Advice**, **Screen**, **People**, **Replays**, **Training**) without external JS frameworks.
+- Endpoints cover `/api/runs/*`, `/api/games/*`, `/api/advice`, `/api/tests/*`, `/api/train/*`, `/api/exploits/*`, and `/api/screen/{status,latest,analyze}`.
+- `app.js` renders 6 tabs (**Play**, **Advice**, **Screen**, **People**, **Replays**, **Training**) without external JS frameworks; **Training** includes launching/monitoring exploiter runs.
 
 ---
 
@@ -145,7 +151,7 @@ uv pip install --python C:\venvs\pokerRL\Scripts\python.exe torch --index-url ht
   ```
 
 ### Running Tests
-The `tests/` directory contains 8 test modules: `test_against_pokerkit.py`, `test_agent.py`, `test_evaluator.py`, `test_humans.py`, `test_rules.py`, `test_screen.py` (mocks Ollama HTTP calls and capture), `test_server.py`, and `test_vec_env.py`.
+The `tests/` directory contains 9 test modules: `test_against_pokerkit.py`, `test_agent.py`, `test_evaluator.py`, `test_exploit.py`, `test_humans.py`, `test_rules.py`, `test_screen.py` (mocks Ollama HTTP calls and capture), `test_server.py`, and `test_vec_env.py`.
 - Screen & server tests:
   ```powershell
   C:\venvs\pokerRL\Scripts\python.exe -m pytest tests/test_screen.py tests/test_server.py -v

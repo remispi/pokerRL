@@ -9,15 +9,18 @@ from __future__ import annotations
 import numpy as np
 
 from poker_env import Rules, VecPoker
+from poker_env import engine as E
 
 
-def evaluate(player, opponent, rules: Rules, env_options: dict, deals: int = 8192,
-             seed: int = 0) -> tuple[float, float]:
+def evaluate_detailed(player, opponent, rules: Rules, env_options: dict, deals: int = 8192,
+                      seed: int = 0) -> dict:
+    """Measure overall and per-position bb/100 (plus 95% margins) on duplicate deals."""
     n = rules.num_players
     env = VecPoker(rules, deals * n, seed=seed, duplicate=n, auto_reset=False, copy=False, **env_options)
     rng = np.random.default_rng(seed)
     hero = np.arange(deals * n) % n
     out = env.reset()
+    buttons = env._S[:, E.BUTTON].copy()
     total = out.rewards.astype(np.int64)
     while (out.seat >= 0).any():
         mine = out.seat == hero
@@ -29,4 +32,15 @@ def evaluate(player, opponent, rules: Rules, env_options: dict, deals: int = 819
         total += out.rewards
     won = total[np.arange(len(hero)), hero] / rules.effective_min_bet
     per_deal = won.reshape(deals, n).mean(1) * 100
-    return float(per_deal.mean()), float(1.96 * per_deal.std(ddof=1) / np.sqrt(deals))
+    overall = (float(per_deal.mean()), float(1.96 * per_deal.std(ddof=1) / np.sqrt(deals)))
+    pos = (hero - buttons) % n
+    by_position = []
+    for k in range(n):
+        vals = won[pos == k] * 100
+        by_position.append((float(vals.mean()), float(1.96 * vals.std(ddof=1) / np.sqrt(deals))))
+    return {"overall": overall, "by_position": by_position}
+
+
+def evaluate(player, opponent, rules: Rules, env_options: dict, deals: int = 8192,
+             seed: int = 0) -> tuple[float, float]:
+    return evaluate_detailed(player, opponent, rules, env_options, deals=deals, seed=seed)["overall"]

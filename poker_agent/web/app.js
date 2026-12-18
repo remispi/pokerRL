@@ -1034,10 +1034,132 @@ function startForm() {
   h("label", {}, "Stack in BB ", stack), h("button.primary", { type: "submit" }, "Start training"));
 }
 
+function exploitForm() {
+  const milestones = app.data?.milestones ?? [];
+  if (!milestones.length) return h("p.muted", {}, "Train an agent first before measuring its exploitability.");
+  const milestone = h("select", { "aria-label": "Target milestone" },
+    [...milestones].reverse().map((m) => h("option", { value: m.id }, m.title)));
+  const minutes = h("input", { type: "number", value: 5, min: 0.5, max: 10000, step: "any", required: true,
+    style: { width: "90px" } });
+  const name = h("input", { type: "text", maxLength: 60, placeholder: "Optional name" });
+  return h("form.row", { onsubmit: guard(async (event) => {
+    event.preventDefault();
+    const button = event.target.querySelector("button");
+    button.disabled = true;
+    button.textContent = "Starting…";
+    try {
+      const reply = await api("exploits", { run: app.run, milestone: milestone.value, minutes: +minutes.value,
+        name: name.value.trim() || undefined });
+      app.exploit = reply.name;
+      toast(`Exploiter "${reply.name}" started.`);
+      await updateExploits($("#exploits"));
+    } finally {
+      button.disabled = false;
+      button.textContent = "Train exploiter";
+    }
+  }) }, h("label", {}, `Target (${app.run}) `, milestone), h("label", {}, "Minutes ", minutes),
+  h("label", {}, "Name ", name), h("button.primary", { type: "submit" }, "Train exploiter"));
+}
+
+async function updateExploits(target) {
+  if (!target) return;
+  const list = await api("exploits");
+  if (!list.length) { target.replaceChildren(); return; }
+  if (!list.some((e) => e.name === app.exploit)) app.exploit = list[0].name;
+  const fmt = (x) => x ? `${signed(x[0], 1)} ± ${number(x[1])}` : "–";
+  const detail = app.exploit ? await api(path("exploits", app.exploit)) : null;
+  const nodes = [
+    h(".panel", {}, h("h2", {}, "Exploit runs"), h(".scroll", {}, h("table.data", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Target"), h("th", {}, "Status"),
+        h("th.n", {}, "Hands"), h("th.n", {}, "Sampled bb/100"), h("th.n", {}, "Greedy bb/100"), h("th", {}, ""))),
+      h("tbody", {}, list.map((e) => {
+        const tgt = e.config?.target?.run ? `${e.config.target.run} (${e.config.target.title || e.config.target.milestone})`
+          : (e.config?.target?.title || "–");
+        const st = e.running ? (e.stopping ? "Stopping…" : "Running") : (e.summary?.status || "Idle");
+        return h("tr", {},
+          h("td", {}, e.name), h("td", {}, tgt), h("td", {}, st),
+          h("td.n", {}, e.summary?.hands ? compact(e.summary.hands) : "0"),
+          h("td.n", {}, fmt(e.summary?.sampled)), h("td.n", {}, fmt(e.summary?.greedy)),
+          h("td", {}, h(".row", {},
+            h("button", { "aria-pressed": String(e.name === app.exploit),
+              onclick: guard(async () => { app.exploit = e.name; await updateExploits(target); }) }, "View"),
+            e.running
+              ? h("button", { disabled: e.stopping, onclick: guard(async () => {
+                  await api("exploits/stop", { name: e.name });
+                  toast("Stopping exploiter after final evaluation.");
+                  await updateExploits(target);
+                }) }, e.stopping ? "Stopping…" : "Stop")
+              : h("button", { onclick: guard(async () => {
+                  await api("exploits", { name: e.name, minutes: 5, resume: true });
+                  toast("Exploiter continues for 5 minutes.");
+                  await updateExploits(target);
+                }) }, "+5 min"))));
+      }))))),
+  ];
+
+  if (detail) {
+    const r = detail.report;
+    const tile = (k, v) => h("div", {}, h(".muted", {}, k), h(".big", {}, v));
+    const sampledPts = detail.metrics.filter((m) => m.sampled).map((m) => [m.hands, m.sampled[0], ` ± ${number(m.sampled[1])}`]);
+    const greedyPts = detail.metrics.filter((m) => m.greedy).map((m) => [m.hands, m.greedy[0], ` ± ${number(m.greedy[1])}`]);
+    const series = [
+      { name: "Sampled", color: "var(--s1)", points: sampledPts },
+      { name: "Greedy", color: "var(--s2)", points: greedyPts },
+    ];
+    nodes.push(h(".panel", {},
+      h("h2", {}, `Exploiter: ${detail.name}`),
+      detail.failed && h("p", { role: "alert" }, `⚠ Exploiter failed: ${detail.failed}`),
+      h(".tiles", { style: { marginBottom: "14px" } },
+        tile("Status", detail.running ? "Running" : (r?.status || "Idle")),
+        tile("Hands", r?.hands ? compact(r.hands) : "0"),
+        tile("Sampled bb/100", fmt(r?.sampled)),
+        tile("Greedy bb/100", fmt(r?.greedy))),
+      h(".legend", {}, series.map((s) => h("span", {}, h("i", { style: { background: s.color } }), s.name))),
+      lineChart(series, { zero: true, format: (v) => signed(v, 1), label: "Exploiter winnings in bb/100" })));
+
+    if (r?.by_position?.length) {
+      const labels = r.position_labels || r.by_position.map((_, i) => `Seat ${i + 1}`);
+      nodes.push(h(".panel", {}, h("h2", {}, "Exploitability by position"), h(".scroll", {},
+        h("table.data", {},
+          h("thead", {}, h("tr", {}, h("th", {}, "Position"), h("th.n", {}, "Sampled bb/100"), h("th.n", {}, "Greedy bb/100"))),
+          h("tbody", {}, labels.map((lbl, i) => h("tr", {},
+            h("td", {}, lbl),
+            h("td.n", {}, fmt(r.by_position[i])),
+            h("td.n", {}, fmt(r.greedy_by_position?.[i])))))))));
+    }
+    if (r?.games?.length) {
+      const hand = Math.min(app.exploitHand || 0, r.games.length - 1);
+      const n = r.games[hand].steps[0].stacks.length;
+      const names = seatNames(n, "Exploiter", "Frozen target");
+      const wrap = h("div", {}, replayer(r.games[hand].steps, names));
+      nodes.push(h(".panel", {},
+        h(".row", { style: { marginBottom: "8px" } },
+          h("h2", { style: { margin: 0, flex: 1 } }, "Recorded hands against target"),
+          h("label", {}, "Hand ", h("select", { onchange: (e) => {
+            app.exploitHand = +e.target.value;
+            wrap.replaceChildren(replayer(r.games[app.exploitHand].steps, names));
+          } }, r.games.map((_, i) => h("option", { value: i, selected: i === hand }, String(i + 1)))))),
+        wrap));
+    }
+    if (r?.opening) {
+      nodes.push(h(".panel", {}, h("h2", {}, "Exploiter opening strategy"), openingChart(r.opening)));
+    }
+  }
+  target.replaceChildren(...nodes);
+}
+
 function viewTraining() {
   const status = h(".stack", { id: "status" });
+  const exploits = h(".stack", { id: "exploits" });
   updateTraining(status);
-  return h(".stack", {}, status, h(".panel", {}, h("h2", {}, "Train a new agent"), startForm()));
+  updateExploits(exploits).catch((err) => toast(err.message));
+  return h(".stack", {},
+    status,
+    h(".panel", {}, h("h2", {}, "Train a new agent"), startForm()),
+    h(".panel", {}, h("h2", {}, "Measure exploitability"),
+      h("p.muted", {}, "Freeze a milestone and train an exploiter solely to beat it. Positive bb/100 shows how much the frozen agent leaks."),
+      exploitForm()),
+    exploits);
 }
 
 function updateTraining(target) {
@@ -1103,7 +1225,10 @@ async function refresh(redraw) {
   await loadRuns();
   await loadRun();
   if (redraw) show(app.tab);
-  else if ($("#status")) updateTraining($("#status"));
+  else {
+    if ($("#status")) updateTraining($("#status"));
+    if ($("#exploits")) updateExploits($("#exploits")).catch(() => {});
+  }
 }
 
 document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", guard(async () => {
