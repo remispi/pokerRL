@@ -97,6 +97,12 @@ def evaluate_masks(a, b, c, d, R, straights):
                 best = max(best, v)
             kickers = TOP5[ranks & ~(1 << t)] >> 12
             best = max(best, R[R_CAT_RANK + 3] << 20 | t << 16 | kickers << 8)
+            if std and flush < 0:
+                if straights[ranks] >= 0:
+                    return R[R_CAT_RANK + 4] << 20 | straights[ranks] << 16
+                return best
+        if std and flush >= 0:
+            return R[R_CAT_RANK + 5] << 20 | flush
         p = HIGH[pairs]
         rest = pairs & ~(1 << p)
         if rest:
@@ -105,6 +111,8 @@ def evaluate_masks(a, b, c, d, R, straights):
             best = max(best, R[R_CAT_RANK + 2] << 20 | p << 16 | q << 12 | kicker << 8)
         kickers = TOP5[ranks & ~(1 << p)] >> 8
         best = max(best, R[R_CAT_RANK + 1] << 20 | p << 16 | kickers << 4)
+    elif std and flush >= 0:
+        return R[R_CAT_RANK + 5] << 20 | flush
 
     if flush >= 0:
         best = max(best, R[R_CAT_RANK + 5] << 20 | flush)

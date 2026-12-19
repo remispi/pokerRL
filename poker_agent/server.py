@@ -54,7 +54,7 @@ class Game:
         self.agent, self.name = agent, name
         self.env = VecPoker(agent.rules, 1, seed=seed, auto_reset=False, threads=1, **agent.env_options)
         self.rng = np.random.default_rng(seed)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.hands = self.net = 0
         self.steps: list[dict] = []
         self.out = None
@@ -179,7 +179,8 @@ class TestGame(Game):
 
 def run_folder(name: str) -> Path:
     folder = train.RUNS / name
-    if not re.fullmatch(r"\w[\w .-]*", name) or not (folder / "config.json").exists():
+    if (not re.fullmatch(r"\w[\w .-]{0,60}", name) or name.endswith((".", " "))
+            or not (folder / "config.json").exists()):
         raise Problem("no such run", 404)
     return folder
 
@@ -219,10 +220,11 @@ class App:
         self.advisers: dict[tuple, Agent] = {}
         self.latest_screen: dict | None = None
         self.screen_seq = 0
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
 
     def running(self, folder: Path) -> bool:
-        process = self.trainers.get(folder.name)
+        with self.lock:
+            process = self.trainers.get(folder.name)
         if process is not None:
             return process.poll() is None
         return train.is_running(folder)
@@ -249,15 +251,19 @@ class App:
 
     def run(self, name: str) -> dict:
         folder = run_folder(name)
-        process = self.trainers.get(name)
+        with self.lock:
+            process = self.trainers.get(name)
         failed = self.last_words(name) if process is not None and process.poll() else None
         return {"name": name, "running": self.running(folder), "failed": failed,
                 "stopping": (folder / train.STOP).exists(), "config": read_json(folder / "config.json"),
                 "metrics": read_metrics(folder), "milestones": self.milestones(folder)}
 
     def milestone(self, name: str, number: str) -> dict:
-        path = run_folder(name) / "milestones" / f"{number}.json"
-        if not re.fullmatch(r"[0-9]+", number) or not path.exists():
+        folder = run_folder(name)
+        if not re.fullmatch(r"[0-9]+", number):
+            raise Problem("no such milestone", 404)
+        path = folder / "milestones" / f"{number}.json"
+        if not path.exists():
             raise Problem("no such milestone", 404)
         return read_json(path)
 
@@ -320,7 +326,18 @@ class App:
     # ---- screen reading ----
 
     def screen_status(self) -> dict:
-        host = screen.ollama_url()
+        try:
+            host = screen.ollama_url()
+        except ValueError as err:
+            return {
+                "ollama_ok": False,
+                "host": None,
+                "models": [],
+                "selected_model": None,
+                "error": str(err),
+                "monitors": screen.list_monitors(),
+                "windows": screen.list_windows(),
+            }
         models, error = [], None
         try:
             models = screen.list_ollama_models(host)
@@ -342,6 +359,8 @@ class App:
             agent = self._load_adviser(str(body["run"]), str(body["milestone"]))
         big_blind = body.get("big_blind")
         if big_blind is not None:
+            if isinstance(big_blind, bool):
+                raise Problem("big_blind must be a positive number")
             try:
                 big_blind = float(big_blind)
             except (TypeError, ValueError):
@@ -468,11 +487,16 @@ class App:
 
     def start_training(self, body: dict) -> dict:
         name = str(body.get("name", "")).strip()
-        if not re.fullmatch(r"\w[\w .-]{0,60}", name) or name.endswith("."):
+        if not exploit.valid_name(name):
             raise Problem("give the run a name made of letters, digits, spaces, dashes or dots")
+        raw_minutes = body.get("minutes")
+        raw_players = body.get("players", 2)
+        raw_stack = body.get("stack", 100)
+        if any(isinstance(v, bool) for v in (raw_minutes, raw_players, raw_stack)):
+            raise Problem("minutes, players and stack must be numbers")
         try:
-            minutes = float(body.get("minutes"))
-            players, stack = int(body.get("players", 2)), int(body.get("stack", 100))
+            minutes = float(raw_minutes)
+            players, stack = int(raw_players), int(raw_stack)
         except (TypeError, ValueError):
             raise Problem("minutes, players and stack must be numbers") from None
         if not 0 < minutes <= 10_000 or not 2 <= players <= 10 or not 2 <= stack <= 10_000:
@@ -502,7 +526,8 @@ class App:
 
     def training_state(self, name: str) -> dict:
         """Whether a run started here is up yet, or why it failed."""
-        process = self.trainers.get(name)
+        with self.lock:
+            process = self.trainers.get(name)
         if process is None:
             raise Problem("no such run", 404)
         if process.poll():
@@ -511,7 +536,8 @@ class App:
 
     @staticmethod
     def last_words(name: str) -> str:
-        log = (train.RUNS / name / "log.txt").read_text("utf-8", errors="replace").strip().splitlines()
+        log_path = train.RUNS / name / "log.txt"
+        log = log_path.read_text("utf-8", errors="replace").strip().splitlines() if log_path.exists() else []
         return log[-1] if log else "no message"
 
     def stop_training(self, body: dict) -> dict:
@@ -524,7 +550,8 @@ class App:
     # ---- exploitability ----
 
     def exploit_running(self, folder: Path) -> bool:
-        process = self.exploiters.get(folder.name)
+        with self.lock:
+            process = self.exploiters.get(folder.name)
         if process is not None:
             return process.poll() is None
         return exploit.is_running(folder)
@@ -534,33 +561,43 @@ class App:
         folders.sort(key=lambda f: (f / "config.json").stat().st_mtime, reverse=True)
         out = []
         for f in folders:
+            try:
+                config = read_json(f / "config.json")
+            except (FileNotFoundError, ValueError):
+                continue
             rep_path = f / "report.json"
             summary = None
             if rep_path.exists():
                 try:
                     rep = read_json(rep_path)
                     summary = {k: rep.get(k) for k in ("status", "hands", "seconds", "sampled", "greedy")}
-                except ValueError:
+                except (FileNotFoundError, ValueError):
                     pass
             out.append({
                 "name": f.name,
                 "running": self.exploit_running(f),
                 "stopping": (f / train.STOP).exists(),
-                "config": read_json(f / "config.json"),
+                "config": config,
                 "summary": summary,
             })
         return out
 
     def exploit_detail(self, name: str) -> dict:
         folder = exploit_folder(name)
-        process = self.exploiters.get(name)
+        with self.lock:
+            process = self.exploiters.get(name)
         failed = None
         if process is not None and process.poll():
             log_path = folder / "log.txt"
             lines = log_path.read_text("utf-8", errors="replace").strip().splitlines() if log_path.exists() else []
             failed = lines[-1] if lines else "no message"
         rep_path = folder / "report.json"
-        report = read_json(rep_path) if rep_path.exists() else None
+        report = None
+        if rep_path.exists():
+            try:
+                report = read_json(rep_path)
+            except (FileNotFoundError, ValueError):
+                report = None
         return {
             "name": name,
             "running": self.exploit_running(folder),
@@ -572,8 +609,11 @@ class App:
         }
 
     def start_exploit(self, body: dict) -> dict:
+        raw_minutes = body.get("minutes")
+        if isinstance(raw_minutes, bool):
+            raise Problem("minutes must be a number")
         try:
-            minutes = float(body.get("minutes"))
+            minutes = float(raw_minutes)
         except (TypeError, ValueError):
             raise Problem("minutes must be a number") from None
         if not 0 < minutes <= 10_000:
@@ -642,7 +682,8 @@ class App:
             case ["screen", "status"]:
                 return self.screen_status()
             case ["screen", "latest"]:
-                return {"result": self.latest_screen}
+                with self.lock:
+                    return {"result": self.latest_screen}
             case ["exploits"]:
                 return self.exploits()
             case ["exploits", name]:
@@ -718,25 +759,31 @@ class Handler(BaseHTTPRequestHandler):
         return [unquote(x) for x in urlsplit(self.path).path.split("/")[2:]]
 
     def do_GET(self):
-        if self.path in FILES:
-            name, kind = FILES[self.path]
+        route = urlsplit(self.path).path
+        if route in FILES:
+            name, kind = FILES[route]
             self._send(200, (WEB / name).read_bytes(), kind)
-        elif self.path.startswith("/api/"):
+        elif route.startswith("/api/"):
             self._answer(lambda: self.app.get(self._parts()))
         else:
             self._send(404, b"not found", "text/plain")
 
     def do_POST(self):
         def make():
-            length = int(self.headers.get("Content-Length") or 0)
-            limit = 15_000_000 if self.path == "/api/screen/analyze" else 10_000
-            if not 0 <= length <= limit or self.headers.get("Content-Type") != "application/json":
+            route = urlsplit(self.path).path
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                raise Problem("invalid Content-Length") from None
+            limit = 15_000_000 if route == "/api/screen/analyze" else 10_000
+            media_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if not 0 <= length <= limit or media_type != "application/json":
                 raise Problem("expected a small JSON body")
             try:
                 body = json.loads(self.rfile.read(length) or b"{}")
             except ValueError:
                 raise Problem("invalid JSON") from None
-            if not self.path.startswith("/api/") or not isinstance(body, dict):
+            if not route.startswith("/api/") or not isinstance(body, dict):
                 raise Problem("not found", 404)
             return self.app.post(self._parts(), body)
 

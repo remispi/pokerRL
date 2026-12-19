@@ -44,6 +44,7 @@ class HumanTest:
     def __init__(self, folder: Path):
         self.folder = folder
         self.lock = threading.RLock()
+        self._luck_lock = threading.Lock()
         self.config = json.loads((folder / "test.json").read_text("utf-8"))
         path = folder / "players.json"
         self.players: dict[str, dict] = json.loads(path.read_text("utf-8")) if path.exists() else {}
@@ -96,18 +97,22 @@ class HumanTest:
         return self.folder / "unfinished" / f"{player}.json"
 
     def save_progress(self, player: str, data: dict):
-        path = self._unfinished(player)
-        path.parent.mkdir(exist_ok=True)
-        write_json(path, data)
+        with self.lock:
+            path = self._unfinished(player)
+            path.parent.mkdir(exist_ok=True)
+            write_json(path, data)
 
     def progress(self, player: str) -> dict | None:
-        path = self._unfinished(player)
-        data = json.loads(path.read_text("utf-8")) if path.exists() else None
-        return None if data and data["id"] in self.offsets else data
+        with self.lock:
+            path = self._unfinished(player)
+            data = json.loads(path.read_text("utf-8")) if path.exists() else None
+            return None if data and data["id"] in self.offsets else data
 
     def finish(self, player: str, hand_id: str, steps: list[dict]):
+        with self._luck_lock:
+            adjusted = self.luck.adjust(steps)
         hand = {"id": hand_id, "player": player, "time": time.time(), "won": steps[-1]["rewards"][0],
-                "adjusted": self.luck.adjust(steps), "steps": steps}
+                "adjusted": adjusted, "steps": steps}
         with self.lock, open(self.folder / "hands.jsonl", "ab+") as file:
             at = file.seek(0, 2)
             if at:
@@ -118,10 +123,10 @@ class HumanTest:
             file.write(json.dumps(hand).encode() + b"\n")
             file.flush()
             self._index(hand, at)
-        self._unfinished(player).unlink(missing_ok=True)
+            self._unfinished(player).unlink(missing_ok=True)
 
     def hand(self, hand_id: str) -> dict:
-        with open(self.folder / "hands.jsonl", "rb") as file:
+        with self.lock, open(self.folder / "hands.jsonl", "rb") as file:
             file.seek(self.offsets[hand_id])
             return json.loads(file.readline())
 

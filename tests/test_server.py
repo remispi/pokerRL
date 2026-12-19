@@ -182,3 +182,22 @@ def test_agents_play_at_their_probabilities():
     for label, count in expected.items():
         if count > 30:
             assert seen.get(label, 0) == pytest.approx(count, abs=4 * count**0.5)
+
+
+def test_http_header_query_and_input_validation(call, monkeypatch):
+    # Accept Content-Type with charset parameter and query strings on static/API routes.
+    assert call("/?v=1", raw=True)[0] == 200
+    assert call("/api/advice", {"hole": "AsKd"}, {"Content-Type": "application/json; charset=utf-8"})[0] in (400, 404)
+    # Malformed Content-Length returns 400 (not 500).
+    assert call("/api/train", {"name": "x", "minutes": 1}, {"Content-Length": "abc"})[0] == 400
+    # Boolean numbers are rejected.
+    assert call("/api/train", {"name": "boolrun", "minutes": True})[0] == 400
+    assert call("/api/train", {"name": "boolrun", "minutes": 1, "players": True})[0] == 400
+    assert call("/api/exploits", {"run": "duel", "milestone": "000", "minutes": True})[0] == 400
+    assert call("/api/screen/analyze", {"big_blind": True})[0] == 400
+    # Remote OLLAMA_HOST degrades screen status cleanly instead of raising 500.
+    monkeypatch.setenv("OLLAMA_HOST", "https://remote.example")
+    monkeypatch.setattr(web.screen, "list_monitors", lambda: [])
+    monkeypatch.setattr(web.screen, "list_windows", lambda: [])
+    status, payload = call("/api/screen/status")
+    assert status == 200 and not payload["ollama_ok"] and "local" in payload["error"].lower()

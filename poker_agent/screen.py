@@ -147,7 +147,8 @@ def ollama_url(url: str | None = None) -> str:
     if "://" not in raw:
         raw = f"http://{raw}"
     parsed = urlsplit(raw)
-    if parsed.scheme not in {"http", "https"} or parsed.hostname not in LOCAL_HOSTS:
+    if (parsed.scheme not in {"http", "https"} or parsed.hostname not in LOCAL_HOSTS
+            or parsed.username or parsed.password or parsed.query or parsed.fragment):
         raise ValueError("only local Ollama endpoints (127.0.0.1 / localhost) are supported")
     return raw
 
@@ -394,7 +395,7 @@ def normalize_reading(raw: dict) -> dict:
 
     raw_seats = list(raw.get("seats") or [])
     n_raw = raw.get("num_players")
-    n = int(n_raw) if isinstance(n_raw, int) and 2 <= n_raw <= 10 else max(2, min(10, len(raw_seats) or 2))
+    n = n_raw if type(n_raw) is int and 2 <= n_raw <= 10 else max(2, min(10, len(raw_seats) or 2))
 
     # Build seat list indexed 0..n-1 before hero rotation.
     by_idx = {i: {"seat": i, "name": f"Seat {i + 1}", "stack": None, "bet": 0.0,
@@ -402,7 +403,7 @@ def normalize_reading(raw: dict) -> dict:
     for k, entry in enumerate(raw_seats):
         if not isinstance(entry, dict):
             continue
-        idx = entry.get("seat") if isinstance(entry.get("seat"), int) else k
+        idx = entry.get("seat") if type(entry.get("seat")) is int else k
         if not 0 <= idx < n:
             continue
         status = str(entry.get("status") or "live").lower()
@@ -419,8 +420,8 @@ def normalize_reading(raw: dict) -> dict:
         }
 
     hero_raw = raw.get("hero_seat")
-    hero_idx = hero_raw if isinstance(hero_raw, int) and 0 <= hero_raw < n else 0
-    rotate = lambda idx: (idx - hero_idx) % n if isinstance(idx, int) and 0 <= idx < n else None  # noqa: E731
+    hero_idx = hero_raw if type(hero_raw) is int and 0 <= hero_raw < n else 0
+    rotate = lambda idx: (idx - hero_idx) % n if type(idx) is int and 0 <= idx < n else None  # noqa: E731
 
     seats = []
     for p in range(n):
@@ -446,7 +447,7 @@ def normalize_reading(raw: dict) -> dict:
                 out.append(c)
         return out
 
-    hero_cards = dedupe(raw.get("hero_cards") or seats[0]["cards"])
+    hero_cards = dedupe(raw.get("hero_cards") or []) or dedupe(seats[0]["cards"])
     board_cards = dedupe(raw.get("board_cards") or [])
     for seat in seats:
         if seat["seat"] == 0 and hero_cards:
@@ -752,6 +753,8 @@ def table_from_snapshot(rules: Rules, *, button: int, pot: int, board: str, hero
                         to_act: int = 0) -> Table:
     """Build a ``Table`` directly from a mid-hand visual snapshot for agent inference."""
     n = rules.num_players
+    if not 0 <= to_act < n:
+        raise ValueError(f"to_act seat {to_act} out of range 0..{n - 1}")
     if len(stacks) != n or len(bets) != n or len(statuses) != n:
         raise ValueError(f"expected {n} seats, got {len(stacks)}")
     board_cards = parse_cards(board)
@@ -776,14 +779,16 @@ def table_from_snapshot(rules: Rules, *, button: int, pot: int, board: str, hero
     s[E.TO_ACT] = to_act
     s[E.NUM_BOARDS] = 1
     s[E.BOARD_LEN] = len(board_cards)
-    cur_bet = max(bets) if bets else 0
+    clean_bets = [max(0, int(b)) for b in bets]
+    cur_bet = max(clean_bets) if clean_bets else 0
     s[E.CUR_BET] = cur_bet
     s[E.FULL_BET] = cur_bet
     s[E.MIN_INC] = max(rules.effective_min_bet,
                        cur_bet - rules.big_blind if street == 0 and cur_bet > rules.big_blind else cur_bet)
     s[E.NUM_BETS] = 1 if cur_bet > 0 else 0
-    s[E.POT] = max(pot, sum(bets))
-    s[E.AGGRESSOR] = bets.index(cur_bet) if cur_bet > 0 else -1
+    bet_sum = sum(clean_bets)
+    s[E.POT] = max(max(0, int(pot)), bet_sum)
+    s[E.AGGRESSOR] = clean_bets.index(cur_bet) if cur_bet > 0 else -1
 
     status_map = {"live": E.LIVE, "folded": E.FOLDED, "all-in": E.ALL_IN, "out": E.OUT}
     num_in = 0
@@ -1096,6 +1101,10 @@ def parse_hotkey(combo: str) -> tuple[int, int]:
 def _load_agent_from_args(run: str | None, milestone: str | None) -> Agent | None:
     if not run:
         return None
+    if not re.fullmatch(r"\w[\w .-]{0,60}", run) or run.endswith((".", " ")):
+        raise ValueError("invalid run name")
+    if milestone and not re.fullmatch(r"[0-9A-Za-z_-]+", milestone):
+        raise ValueError("invalid milestone id")
     folder = Path("runs") / run / "milestones"
     if not folder.exists():
         raise FileNotFoundError(f"no milestones found in {folder}")

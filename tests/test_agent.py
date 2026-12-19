@@ -168,10 +168,22 @@ def test_stop_file_ends_training(tmp_path, monkeypatch):
     assert trainer.hands == 0 and not (tmp_path / "test" / training.STOP).exists()
 
 
-@pytest.mark.parametrize("name", ["../x", "a/b", "", ".hidden"])
+@pytest.mark.parametrize("name", ["../x", "a/b", "", ".hidden", "trailing.", "trailing "])
 def test_run_names_stay_in_the_runs_folder(name):
     with pytest.raises(ValueError):
         training.Trainer(HU, config(name=name))
+
+
+def test_trainer_resume_cli_rejects_traversal_and_past_pool_collects(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit):
+        training.main(["--resume", "--name", "../bad"])
+
+    monkeypatch.setattr(training, "RUNS", tmp_path)
+    trainer = training.Trainer(HU, config(past_tables=0.5, tables=32, steps=16, carry=8, batch=128))
+    trainer.past.append({k: v.clone() for k, v in trainer.agent.net.state_dict().items()})
+    hands = trainer.collect()
+    stats = trainer.learn()
+    assert hands >= 0 and stats.get("decisions", 0) > 0 and all(np.isfinite(list(stats.values())))
 
 
 def test_decisions_are_learned_from_once():

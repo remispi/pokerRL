@@ -19,7 +19,7 @@ def single_env(agent) -> VecPoker:
     if cache is None:
         cache = {}
         _ENV_CACHE.envs = cache
-    key = (agent.rules.to_json(), agent.raise_sizes, agent.history)
+    key = (agent.rules, agent.raise_sizes, agent.history)
     env = cache.get(key)
     if env is None:
         env = VecPoker(agent.rules, 1, auto_reset=False, threads=1, **agent.env_options)

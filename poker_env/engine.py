@@ -450,6 +450,50 @@ def showdown(s, R, T, contesting, pot, rake):
     n = R[R_PLAYERS]
     boards = s[NUM_BOARDS]
     length = s[BOARD_LEN]
+    if contesting == 2 and boards == 1 and not R[R_HILO]:
+        p0 = -1
+        p1 = -1
+        for p in range(n):
+            if s[STATUS + p] == LIVE or s[STATUS + p] == ALL_IN:
+                if p0 < 0:
+                    p0 = p
+                else:
+                    p1 = p
+                    break
+        if s[TOTAL + p0] > s[TOTAL + p1]:
+            p0, p1 = p1, p0
+        board = s[BOARD : BOARD + length]
+        h0 = high_value(s[HOLE + p0 * MAX_HOLE : HOLE + p0 * MAX_HOLE + R[R_HOLE]], board, R, T)
+        h1 = high_value(s[HOLE + p1 * MAX_HOLE : HOLE + p1 * MAX_HOLE + R[R_HOLE]], board, R, T)
+        t0 = np.int64(s[TOTAL + p0])
+        t1 = np.int64(s[TOTAL + p1])
+        if t0 == t1:
+            main_net = pot - rake
+        else:
+            gross0 = np.int64(s[DEAD])
+            for q in range(n):
+                tq = np.int64(s[TOTAL + q])
+                if tq > 0:
+                    gross0 += min(tq, t0)
+            cut0 = rake * gross0 // pot
+            main_net = gross0 - cut0
+            s[WON + p1] += (pot - rake) - main_net
+        if h0 > h1:
+            s[WON + p0] += main_net
+        elif h1 > h0:
+            s[WON + p1] += main_net
+        elif main_net > 0:
+            unit = R[R_UNIT]
+            share = main_net // 2 // unit * unit
+            left = main_net - 2 * share
+            start = (s[BUTTON] + 1) % n if R[R_ODD_CHIP] == 0 else s[BUTTON]
+            d0 = (p0 - start) % n
+            d1 = (p1 - start) % n
+            first, second = (p0, p1) if d0 < d1 else (p1, p0)
+            extra = min(unit, left)
+            s[WON + first] += share + extra
+            s[WON + second] += share + (left - extra)
+        return
     high = np.full((MAX_BOARDS, P), -1, np.int64)
     low = np.full((MAX_BOARDS, P), NO_LOW, np.int64)
     for p in range(n):

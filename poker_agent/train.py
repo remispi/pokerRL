@@ -100,7 +100,7 @@ class Trainer:
     def __init__(self, rules: Rules, config: Config, resume: bool = False):
         self.rules, self.c = rules, config
         c = config
-        if not re.fullmatch(r"[\w][\w .-]{0,60}", c.name):
+        if not re.fullmatch(r"[\w][\w .-]{0,60}", c.name) or c.name.endswith((".", " ")):
             raise ValueError("run names use letters, digits, spaces, dots, dashes and underscores")
         self.dir = RUNS / c.name
         self.milestone_dir = self.dir / "milestones"
@@ -131,6 +131,7 @@ class Trainer:
             self.optimizer.load_state_dict(saved["optimizer"])
             for key in ("hands", "updates", "elapsed", "achieved", "past"):
                 setattr(self, key, saved[key])
+            self.past = [{k: v.to(self.device) for k, v in sd.items()} for sd in self.past]
         self.next_past = (self.hands // c.past_every + 1) * c.past_every
         self.rival = self.agent.copy()
         self.milestone_dir.mkdir(parents=True, exist_ok=True)
@@ -172,38 +173,36 @@ class Trainer:
             self.rival.net.load_state_dict(self.past[self.rng.integers(len(self.past))])
         hands = 0
         for t in range(c.carry, c.carry + c.steps):
-            obs = torch.from_numpy(self.out.obs).to(d)
-            mask = torch.from_numpy(self.out.mask).to(d)
-            seat = torch.from_numpy(self.out.seat).to(d).long()
+            obs, mask, seat = self.obs[t], self.mask[t], self.seat[t]
+            obs.copy_(torch.from_numpy(self.out.obs))
+            mask.copy_(torch.from_numpy(self.out.mask))
+            seat.copy_(torch.from_numpy(self.out.seat))
             if self.past and k:
-                todo = torch.ones(c.tables, dtype=torch.bool, device=d)
+                todo = self.todo[t]
+                todo.fill_(True)
                 todo[:k] = seat[:k] == self.learner
-                action = torch.ones(c.tables, dtype=torch.long, device=d)
-                logp = torch.zeros(c.tables, device=d)
-                if todo.any():
-                    with autocast_context(d):
-                        lp = masked_log_probs(self.agent.net(obs[todo]), mask[todo])
-                    act = torch.multinomial(lp.exp(), 1).squeeze(1)
-                    action[todo] = act
-                    logp[todo] = lp.gather(1, act[:, None]).squeeze(1)
-                rival_rows = ~todo
-                if rival_rows.any():
-                    with autocast_context(d):
-                        rp = masked_log_probs(self.rival.net(obs[rival_rows]), mask[rival_rows])
-                    action[rival_rows] = torch.multinomial(rp.exp(), 1).squeeze(1)
+                with autocast_context(d):
+                    lp = masked_log_probs(self.agent.net(obs), mask)
+                    rp = masked_log_probs(self.rival.net(obs[:k]), mask[:k])
+                lp_mix = lp.clone()
+                lp_mix[:k] = torch.where(todo[:k, None], lp[:k], rp)
+                action = torch.multinomial(lp_mix.exp(), 1).squeeze(1)
+                action = torch.where(seat >= 0, action, 1)
+                logp = torch.where(todo, lp.gather(1, action[:, None]).squeeze(1), 0.0)
             else:
-                todo = torch.ones(c.tables, dtype=torch.bool, device=d)
+                self.todo[t].fill_(True)
                 with autocast_context(d):
                     lp = masked_log_probs(self.agent.net(obs), mask)
                 action = torch.multinomial(lp.exp(), 1).squeeze(1)
+                action = torch.where(seat >= 0, action, 1)
                 logp = lp.gather(1, action[:, None]).squeeze(1)
-            self.obs[t], self.mask[t], self.seat[t], self.action[t] = obs, mask, seat, action
-            self.hidden[t] = torch.from_numpy(self.env.privileged(dtype=np.bool_)).to(d)
+            self.action[t] = action
             self.logp[t] = logp
-            self.todo[t] = todo
+            self.hidden[t].copy_(torch.from_numpy(self.env.privileged(dtype=np.bool_)))
             self.out = self.env.step(action.cpu().numpy())
-            self.reward[t] = torch.from_numpy(self.out.rewards).to(d) * self.reward_scale
-            self.done[t] = torch.from_numpy(self.out.done).to(d)
+            self.reward[t].copy_(torch.from_numpy(self.out.rewards))
+            self.reward[t].mul_(self.reward_scale)
+            self.done[t].copy_(torch.from_numpy(self.out.done))
             hands += int(self.out.done.sum())
         return hands
 
@@ -228,7 +227,12 @@ class Trainer:
         need_idx = need.flatten().nonzero().squeeze(1)
         values = torch.zeros(obs.shape[0], device=self.device)
         with torch.no_grad(), autocast_context(self.device):
-            if len(need_idx):
+            if len(need_idx) == obs.shape[0]:
+                values = torch.cat([
+                    self.critic(o, h.float()).float().squeeze(1)
+                    for o, h in zip(obs.split(65536), hidden.split(65536))
+                ])
+            elif len(need_idx):
                 values[need_idx] = torch.cat([
                     self.critic(o, h.float()).float().squeeze(1)
                     for o, h in zip(obs[need_idx].split(65536), hidden[need_idx].split(65536))
@@ -411,7 +415,10 @@ def main(argv=None):
     rules_file, players, stack, resume = (args.pop(k) for k in ("rules", "players", "stack", "resume"))
     given = {k: tuple(v) if k == "raise_sizes" else v for k, v in args.items() if v is not None}
     if resume:
-        saved = json.loads((RUNS / given.get("name", Config.name) / "config.json").read_text("utf-8"))
+        run_name = given.get("name", Config.name)
+        if not re.fullmatch(r"[\w][\w .-]{0,60}", run_name) or run_name.endswith((".", " ")):
+            parser.error("run names use letters, digits, spaces, dots, dashes and underscores")
+        saved = json.loads((RUNS / run_name / "config.json").read_text("utf-8"))
         rules = Rules(**saved.pop("rules"))
         saved["raise_sizes"] = tuple(saved["raise_sizes"])
         if rules_file or players or stack:

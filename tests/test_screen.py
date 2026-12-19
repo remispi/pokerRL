@@ -292,3 +292,34 @@ def test_snapshot_edge_cases_and_straight_draws():
     assert screen.describe_hand_and_board(["Jc", "9d"], ["8h", "7s", "5c"])["draws"] == ["double gutshot straight draw"]
     assert screen.describe_hand_and_board(["As", "2c"], ["3d", "4h", "9c"])["draws"] == ["gutshot straight draw"]
     assert screen.describe_hand_and_board(["As", "Kd"], ["Qc", "Jh", "2s"])["draws"] == ["gutshot straight draw"]
+
+
+def test_screen_validation_and_security_guards():
+    for bad in ("http://user:pw@127.0.0.1:11434", "http://127.0.0.1:11434/?x=1", "http://localhost:11434#frag"):
+        with pytest.raises(ValueError):
+            screen.ollama_url(bad)
+
+    # Boolean indices are ignored rather than coerced to seat 0/1, and placeholder hero_cards fall back to seat 0 cards.
+    reading = screen.normalize_reading(_sample_reading(
+        num_players=True, hero_seat=0, button_seat=True, to_act_seat=False,
+        hero_cards=["??", "??"],
+        seats=[
+            {"seat": 0, "name": "Hero", "stack": 970, "bet": 0, "status": "live",
+             "cards": ["As", "Kd"], "last_action": ""},
+            {"seat": 1, "name": "Villain", "stack": 940, "bet": 30, "status": "live",
+             "cards": [], "last_action": ""},
+        ],
+    ))
+    assert reading["num_players"] == 2
+    assert reading["button_seat"] is None and reading["to_act_seat"] is None
+    assert reading["hero_cards"] == ["As", "Kd"]
+
+    with pytest.raises(ValueError, match="to_act"):
+        screen.table_from_snapshot(
+            holdem(num_players=2), button=0, pot=15, board="", hero_hole="AsKd",
+            stacks=[995, 990], bets=[5, 10], statuses=["live", "live"], to_act=2,
+        )
+    with pytest.raises(ValueError, match="invalid"):
+        screen._load_agent_from_args("../runs", None)
+    with pytest.raises(ValueError, match="invalid"):
+        screen._load_agent_from_args("heads-up", "../latest")

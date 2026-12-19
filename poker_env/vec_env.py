@@ -220,11 +220,28 @@ def step_tables(S, R, T, rng, stacks, kinds, values, auto, rewards, done,
 
 
 @njit(cache=True, error_model="numpy")
-def decode(amounts, actions, kinds, values):
-    for i in range(len(actions)):
-        a = actions[i]
-        kinds[i] = min(a, RAISE)
-        values[i] = amounts[i, a] if 0 <= a < amounts.shape[1] else 0
+def validate_and_decode(S, amounts, actions, kinds, values):
+    """Validate actions and decode into (kinds, values) in one pass. Returns first bad index or -1."""
+    ncols = amounts.shape[1]
+    for i in range(len(S)):
+        if not S[i, DONE]:
+            a = actions[i]
+            if a < 0 or a >= ncols:
+                return i
+            amt = amounts[i, a]
+            if amt < 0:
+                return i
+            kinds[i] = RAISE if a > RAISE else a
+            values[i] = amt
+    return -1
+
+
+@njit(cache=True, error_model="numpy", parallel=True)
+def observe_seat(S, R, seat, history, out):
+    for i in prange(len(S)):
+        s = S[i]
+        bounds = legal(s, R) if s[TO_ACT] == seat else (0, 0, 0)
+        write_obs(s, R, seat, history, bounds, out[i])
 
 
 @njit(cache=True, error_model="numpy", parallel=True)
@@ -325,8 +342,8 @@ class VecPoker:
         n = self.num_tables
         if seed is not None:
             self._S[:, E.DECK : E.DECK + 52] = 0
-            for row in self._S:
-                E.init_deck(row, self._R)
+            E.init_deck(self._S[0], self._R)
+            self._S[:, E.DECK : E.DECK + 52] = self._S[0, E.DECK : E.DECK + 52]
             self._seed(seed)
         which = np.ones(n, dtype=np.bool_) if which is None else np.asarray(which, dtype=np.bool_)
         if which.shape != (n,):
@@ -342,7 +359,8 @@ class VecPoker:
             self._stacks[which] = stacks[which]
         if stacks is not None or seed is not None or not self._started:
             self._S[which, E.STACK : E.STACK + self.rules.num_players] = self._stacks[which]
-        numba.set_num_threads(self.threads)
+        if numba.get_num_threads() != self.threads:
+            numba.set_num_threads(self.threads)
         failed = reset_tables(self._S, self._R, self._T, self._rng, self._stacks, which,
                               self.auto_reset, self._rewards)
         self._check(failed)
@@ -353,12 +371,12 @@ class VecPoker:
     def step(self, actions) -> Step:
         """Play one menu action per table. An illegal action raises and changes nothing."""
         actions = self._ints(actions, "actions")
-        bad = first_bad_choice(self._S, self._amounts, actions)
+        bad = validate_and_decode(self._S, self._amounts, actions, self._kinds, self._values)
         if bad >= 0:
             raise ValueError(f"illegal action {actions[bad]} at table {bad}; "
                              f"legal: {np.flatnonzero(self._amounts[bad] >= 0).tolist()}")
-        numba.set_num_threads(self.threads)
-        decode(self._amounts, actions, self._kinds, self._values)
+        if numba.get_num_threads() != self.threads:
+            numba.set_num_threads(self.threads)
         return self._step()
 
     def step_raw(self, kinds, amounts) -> Step:
@@ -370,7 +388,8 @@ class VecPoker:
             to_call, lo, hi = E.legal(self._S[bad], self._R)
             raise ValueError(f"illegal action ({self._kinds[bad]}, {self._values[bad]}) at table "
                              f"{bad}; to call {to_call}, raise to {lo}-{hi}")
-        numba.set_num_threads(self.threads)
+        if numba.get_num_threads() != self.threads:
+            numba.set_num_threads(self.threads)
         return self._step()
 
     def _ints(self, values, name):
@@ -408,10 +427,10 @@ class VecPoker:
         """Observation of one fixed seat at every table, whoever is to act."""
         if not 0 <= seat < self.rules.num_players:
             raise ValueError("no such seat")
+        if numba.get_num_threads() != self.threads:
+            numba.set_num_threads(self.threads)
         out = np.zeros_like(self._obs)
-        for s, row in zip(self._S, out):
-            bounds = E.legal(s, self._R) if s[E.TO_ACT] == seat else (0, 0, 0)
-            write_obs(s, self._R, seat, self.history, bounds, row)
+        observe_seat(self._S, self._R, seat, self.history, out)
         return out
 
     def privileged(self, *, dtype=np.float32) -> np.ndarray:
@@ -419,7 +438,8 @@ class VecPoker:
 
         Only for training a critic, which judges decisions afterwards and never makes them.
         """
-        numba.set_num_threads(self.threads)
+        if numba.get_num_threads() != self.threads:
+            numba.set_num_threads(self.threads)
         if np.dtype(dtype) == np.bool_:
             write_privileged(self._S, self._R, self._seat, self._priv_bool)
             return self._priv_bool.copy() if self.copy else self._priv_bool
