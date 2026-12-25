@@ -36,6 +36,13 @@ STOP = "STOP"  # creating this file in the run folder ends training cleanly
 RUNNING = "RUNNING"  # touched while training, so that the UI and a second trainer can tell
 
 
+def env_threads(tables: int) -> int:
+    """Threads for the training tables, a quarter of VecPoker's own choice. Training mostly waits for
+    the GPU, so more threads don't speed it up; they double the CPU time, and slow it down when
+    other programs need the cores."""
+    return max(1, tables // 1024)
+
+
 def is_running(folder: Path) -> bool:
     try:
         return time.time() - (folder / RUNNING).stat().st_mtime < 60
@@ -140,7 +147,8 @@ class Trainer:
             {**asdict(c), "rules": json.loads(rules.to_json())}, indent=2), encoding="utf-8")
 
         seed = c.seed + self.updates  # fresh cards after resuming
-        self.env = VecPoker(rules, c.tables, seed=seed, copy=False, **self.agent.env_options)
+        self.env = VecPoker(rules, c.tables, seed=seed, copy=False,
+                            threads=env_threads(c.tables), **self.agent.env_options)
         self.rng = np.random.default_rng(seed)
         self._allocate()
 
