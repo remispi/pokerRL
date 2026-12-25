@@ -57,6 +57,14 @@ def test_critic_sees_the_true_hidden_cards(rules):
         out = env.step(BOTS["random"].act(env, out, rng))
 
 
+def test_training_leaves_cores_free(tmp_path, monkeypatch):
+    monkeypatch.setattr(training, "RUNS", tmp_path)
+    assert [training.env_threads(n) for n in (1, 1024, 4096, 16384)] == [1, 1, 4, 16]
+    trainer = training.Trainer(HU, training.Config(name="threads", tables=2048, steps=4, carry=2,
+                                                   width=32, device="cpu"))
+    assert trainer.env.threads <= 2
+
+
 def test_suits_are_interchangeable():
     agent = Agent(HU, device="cpu")
     env = VecPoker(HU, 64, seed=0, auto_reset=False, **agent.env_options)
