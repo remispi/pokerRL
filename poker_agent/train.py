@@ -96,6 +96,11 @@ def advantages(values, rewards, done, seat, gae):
     return adv, complete
 
 
+def finished_hands(done):
+    """Which decisions of (steps, tables) belong to a hand that ends within these steps."""
+    return done.flip(0).cummax(0).values.flip(0)
+
+
 class Trainer:
     def __init__(self, rules: Rules, config: Config, resume: bool = False):
         self.rules, self.c = rules, config
@@ -220,10 +225,13 @@ class Trainer:
         c = self.c
         shape = self.done.shape
         obs, hidden = self.obs.flatten(0, 1), self.hidden.flatten(0, 1)
-        need = torch.ones(shape, dtype=torch.bool, device=self.device)
+        # Only finished hands are learned from, once each, so only they need the critic's opinion.
+        need = finished_hands(self.done)
         k = self.num_past
-        if self.past and k and not (self.todo[:, :k] & (self.seat[:, :k] != self.learner[None, :])).any():
-            need[:, :k] = self.seat[:, :k] == self.learner[None, :]
+        # When the first earlier version joins in mid-hand, its seat has decisions of both kinds and
+        # the learned ones build on the others: judge all of them that once.
+        if not (self.past and k and (self.todo[:, :k] & (self.seat[:, :k] != self.learner[None, :])).any()):
+            need &= self.todo
         need_idx = need.flatten().nonzero().squeeze(1)
         values = torch.zeros(obs.shape[0], device=self.device)
         with torch.no_grad(), autocast_context(self.device):

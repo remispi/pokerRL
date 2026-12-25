@@ -236,3 +236,34 @@ def test_privileged_bool_matches_float_and_trainer_handles_tiny_batches():
     trainer.done[trainer.c.carry, 0] = True
     res = trainer.learn()
     assert res["decisions"] == 1 and all(np.isfinite(list(res.values())))
+
+
+def test_critic_skips_only_decisions_that_do_not_matter(tmp_path, monkeypatch):
+    """Judging fewer decisions must leave every advantage that is learned from unchanged."""
+    monkeypatch.setattr(training, "RUNS", tmp_path)
+    c = training.Config(name="skip", tables=64, steps=24, carry=12, width=32, batch=256, device="cpu")
+    trainer = training.Trainer(HU, c)
+    judged = []
+    trainer.critic.register_forward_hook(
+        lambda net, args, out: None if torch.is_grad_enabled() else judged.append(len(out)))
+    found = []
+    real = training.advantages
+
+    def compare(values, rewards, done, seat, gae):
+        with torch.no_grad():
+            every = trainer.critic.forward(trainer.obs.flatten(0, 1), trainer.hidden.flatten(0, 1).float())
+        full, complete = real(every.view(done.shape), rewards, done, seat, gae)
+        adv, _ = real(values, rewards, done, seat, gae)
+        used = complete & trainer.todo
+        assert torch.allclose(adv[used], full[used], atol=1e-5)
+        found.append(int(used.sum()))
+        return adv, complete
+
+    monkeypatch.setattr(training, "advantages", compare)
+    for update in range(5):
+        if update == 2:  # an earlier version takes over a seat, also in hands already under way
+            trainer.past.append({k: v.clone() for k, v in trainer.agent.net.state_dict().items()})
+        trainer.collect()
+        trainer.learn()
+    assert min(found) > 0
+    assert judged[-1] == found[-1] < trainer.done.numel()
