@@ -8,7 +8,10 @@ limit, complete a short all-in to the full bet instead of adding a full bet to i
 a first all-in below the minimum bet or raise as a full one.
 """
 
+import os
 import random
+import warnings
+from concurrent.futures import ProcessPoolExecutor
 
 import pytest
 
@@ -155,8 +158,33 @@ def table_board(table):
     return to_str(table._s[base : base + 5])
 
 
+def play_many(variant, seeds):
+    """Hands played to the end, and the seeds that failed."""
+    warnings.filterwarnings("ignore", "A card being dealt")
+    finished, failed = 0, []
+    for seed in seeds:
+        try:
+            finished += play(variant, seed)
+        except Exception:
+            failed.append(seed)
+    return finished, failed
+
+
+@pytest.fixture(scope="module")
+def pool():
+    """PokerKit is slow pure Python, so the hands are shared out between processes."""
+    play("nl", 0)  # compiles the engine once; the workers then load it from Numba's cache
+    with ProcessPoolExecutor(min(8, os.cpu_count() or 1)) as executor:
+        yield executor
+
+
 @pytest.mark.filterwarnings("ignore:A card being dealt")
 @pytest.mark.parametrize("variant", ["nl", "limit", "plo", "o8", "short"])
-def test_lockstep(variant):
-    finished = sum(play(variant, seed) for seed in range(1500))
-    assert finished > 900  # the rest stop where conventions differ
+def test_lockstep(variant, pool):
+    jobs = [pool.submit(play_many, variant, range(at, at + 50)) for at in range(0, 1500, 50)]
+    results = [job.result() for job in jobs]
+    for _, failed in results:
+        for seed in failed:
+            play(variant, seed)  # again in this process, where pytest explains the failure
+            pytest.fail(f"{variant} hand {seed} failed in a worker but not here")
+    assert sum(finished for finished, _ in results) > 900  # the rest stop where conventions differ
