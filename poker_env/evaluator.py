@@ -3,6 +3,8 @@
 value = strength of the category << 20 | up to five 4-bit kicker ranks
 """
 
+from functools import lru_cache
+
 import numpy as np
 from numba import njit
 
@@ -33,11 +35,17 @@ HIGH, TOP5, COUNT, LOW = _build()
 
 def straight_table(rules) -> np.ndarray:
     """Top rank of the best straight in each rank mask, -1 for none."""
+    # Building it takes milliseconds and every Table needs one, so build each kind only once.
+    return _straight_table(rules.deck_size, rules.ace_plays_low).copy()
+
+
+@lru_cache
+def _straight_table(deck_size: int, ace_plays_low: bool) -> np.ndarray:
     table = np.full(8192, -1, np.int64)
-    lowest = 13 - rules.deck_size // 4
+    lowest = 13 - deck_size // 4
     wheel = 1 << 12 | 0b1111 << lowest
     masks = [(0b11111 << r, r + 4) for r in range(8, lowest - 1, -1)]
-    if rules.ace_plays_low:
+    if ace_plays_low:
         masks.append((wheel, lowest + 3))
     for mask in range(8192):
         for need, top in masks:
